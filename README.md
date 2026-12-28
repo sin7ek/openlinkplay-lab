@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.2.0
+# OpenLinkplay Lab v0.3.0
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -24,8 +24,9 @@ databasemap (inclusief eventuele SQLite WAL-bestanden), bewerk de stack in
 Portainer en vervang de volledige compose door [compose.yaml](compose.yaml).
 Bij een succesvolle publicatie kun je hierna **Re-pull image and redeploy**
 gebruiken. De DB, mirror en archive mounts blijven op dezelfde plek.
-De database wordt niet gewist; de worker voegt de functiehash-kolom toe en
-heranalyseert eerdere images (analyzer 2). Wacht tot de fase weer IDLE is.
+De database wordt niet gewist; analyzer 3 voegt een pakketrapportkolom toe en
+heranalyseert de oude images. Wacht tot de fase weer IDLE is. Vanaf 0.2.0 is de
+compose ongewijzigd: bij gebruik van :latest volstaat Re-pull image and redeploy.
 
 **Nieuwe installatie:** Stacks → Add stack → Web editor → plak compose.yaml.
 De bestaande S3-inventaris en mirror moeten onder `/mnt/blackpool/openlinkplay`
@@ -39,12 +40,78 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.2.0 .
+docker build -t openlinkplay-lab:0.3.0 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.2.0` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.0` in Portainer en deploy zonder Re-pull.
 
-## Functies in 0.2.0
+## Nieuw in 0.3.0 — A98 en Quasar
+
+- De 19 publiek gecatalogiseerde Quasar-pakketten (1.853.804.096 bytes)
+  hebben vaste bronlinks, verwachte grootte en SHA-256. Drie zijn expliciet
+  Linkplay A98: Elari SmartBeat, IRBIS A en Prestigio Smartmate. JBL Link
+  Music/Portable, andere Amlogic-modellen en Allwinner zijn vergelijkingsmateriaal,
+  geen bewezen WiiM Home-compatibele firmware. Zie de [publieke catalogus](https://huggingface.co/datasets/vypivshiy/iot-quasar-dataset/blob/main/catalog.json).
+- Metadata: 38 bijbehorende manifest/check_updates-bestanden en de originele
+  catalogus. Deze worden alleen bewaard; er worden geen update-API's nagebootst.
+- Hardware-archief: A98/A98M-datasheets, PCM5121-referentieschema, EVB quickstart,
+  Audio Pro A48 interne foto's en twee modulefoto's. Ook de officiële A10/C10
+  MKII WiiM Edition release notes als verwijzingen; hiervoor is geen publiek
+  binair downloadadres vastgesteld.
+- Bronstatus, groepsselectie (alle, Quasar, A98, documentatie) en kopieerbare
+  downloadcommando's. De firmware, metadata en documenten worden in imports
+  bewaard met SHA-256-receipts, zonder de bestaande mirror te wijzigen.
+- Statische herkenning op magic bytes: ZIP, tar, xz, gzip, zstd, CPIO/newc en
+  SWUpdate, UBI/UBIFS (ubi-reader), SquashFS/uImage en ELF. De bestaande
+  ELF/sectie/functiehash-analyse wordt voor aangetroffen WMRM-componenten
+  hergebruikt. Een pakketrapport toont de geneste paden, formaten, omvang,
+  niet-onderzochte delen en analysefouten. Exporteer alle pakketrapporten
+  via het dashboard of /export/package-scans.json.
+- Geen flashen, geen uitvoering van binaries, geen mounten van vreemde
+  bestandssystemen, geen sleutels of ontcijfering. Archive paths worden niet
+  als hostpaden gebruikt; alleen geselecteerde reguliere bestanden worden
+  gelezen. RAR, Android sparse/ext, onleesbare/versleutelde delen en
+  onbekende formaten worden geregistreerd, niet automatisch gedecodeerd.
+
+### Alle directe bestanden downloaden op Tower
+
+Na publicatie van 0.3.0 en een Portainer-repull:
+
+```bash
+install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports
+docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --memory 256m --cpus 1 --pids-limit 64 \
+  -v /mnt/blackpool/openlinkplay/imports:/imports \
+  ghcr.io/sin7ek/openlinkplay-lab:0.3.0 python /app/ota.py download all
+```
+
+Dit probeert 81 vaste publieke bestanden: 19 Quasar-images, 39 JSON's,
+7 hardware-documenten/afbeeldingen en 16 oudere firmware/MCU-kandidaten.
+De downloader herkent bestaande bestanden met een overeenkomende catalogushash
+of receipt, slaat ze over en probeert de rest. Fouten per bestand worden als
+JSON gelogd, een mislukte batch heeft exitcode 1. De originele bestandsnaam
+wordt bij Quasar voorafgegaan door het platform. Een digestmismatch stopt
+de import. Het zijn onderzoeksbestanden, geen fabrikant-gevalideerde signaturen.
+
+Vervang `all` in dit commando desgewenst door `quasar`, `a98`, `docs` of
+een individuele source-ID. Voor de aparte gepubliceerde Hugging Face-mirror
+gebruik je `download quasar --mirror` met dezelfde verwachte hashes;
+redirects voor deze mirror zijn beperkt tot de HF-opslagdomeinen.
+Andere redirects, 403/404 en ongeldige content worden als fout gemeld.
+De oorspronkelijke URL en werkelijk gekozen download-URL staan in de receipt.
+Nog niet live geverifieerd vanuit de ontwikkelomgeving.
+
+### Zelf importeren
+
+Plaats rechtmatig verkregen firmware in `/mnt/blackpool/openlinkplay/imports/`
+(platte map, leesbaar door UID 99). De vijfminutenindex registreert de bestanden
+en analyseert de nieuwe images automatisch. PDF's, foto's en *.meta.json
+blijven documentatie (geen firmware-image). Bestanden met onbekende
+extensie kunnen als .bin worden geïmporteerd. De worker heeft geen netwerk,
+en de archiefmount is read-only. Downloads draaien apart, alleen met de
+importmap als schrijfbare mount.
+
+### Eerder bestaande functies
 
 - Firmwarecatalogus, SHA-256 deduplicatie en productreferenties (registraties
   zijn geen bewijs van model- of appcompatibiliteit).
@@ -57,49 +124,10 @@ Zet dan `LAB_IMAGE=openlinkplay-lab:0.2.0` in Portainer en deploy zonder Re-pull
   gelijke bytes bewijzen geen gelijk runtimegedrag, gelijke grootte evenmin.
 - Componenten: doorzoek de geïndexeerde componenten en directe afhankelijkheden.
 - CSV-exports van firmware, WMRM en bronnen en volledige ELF-metadata als JSON.
-- OTA & imports: een bronregister met gevonden publieke links en bekende API's.
-  Kopieer het download- of testcommando naar Tower. De aparte eenmalige
-  downloader gebruikt uitsluitend expliciet gepubliceerde, vaste HTTPS-bestandslinks,
-  geen credentials of verzoeken naar apparaten. Er is geen netwerkendpunt voor
-  downloads in de webserver. Geen redirect-following of automatisch raden van
-  firmwareversies. HTTP-fouten worden als fout gemeld, zonder omwegen.
-
-De officiële Arylic downloadlijst publiceert MCU-bestanden, niet de netwerk-
-firmware. De Audio Pro release-CDN-link uit het EE-forum is een kandidaat; niet
-bevestigd bereikbaar. WiiM OTA API's zijn als bron geregistreerd, maar bieden
-voor zover vastgesteld geen openbaar firmwarecatalogus. Het Lab doet geen
-queryparameter- of identifier-enumeratie.
-
-### Zelf importeren
-
-Plaats gedownloade en rechtmatig verkregen images in
-`/mnt/blackpool/openlinkplay/imports/` (platte map, leesbaar door UID 99).
-De vijfminutenindex registreert ze automatisch. De downloader maakt een
-SHA-256-receipt in dezelfde map. MCU/opaque pakketten zonder SquashFS komen als
-unsupported in de index; ZIP en RAR worden niet automatisch uitgepakt. Pak
-zulke bestanden zelf in een aparte tijdelijke map uit en importeer het
-juiste image afzonderlijk. Geen bootloader flashen met dit Lab.
-
-Handmatig alleen de publieke URL's testen:
-
-```bash
-docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges \
-  --read-only ghcr.io/sin7ek/openlinkplay-lab:latest python /app/ota.py probe all
-```
-
-Een specifieke download (zelfde commando wordt in het dashboard gegenereerd):
-
-```bash
-docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --memory 256m --cpus 1 --pids-limit 64 \
-  -v /mnt/blackpool/openlinkplay/imports:/imports \
-  ghcr.io/sin7ek/openlinkplay-lab:latest python /app/ota.py download up2stream_mini_v4
-```
-
-`list` geeft alle bron-ID's. `download all` downloadt de vaste publieke
-bestandslinks, niet API's of catalogi. Een 403/404/redirect stopt die download.
-Bestanden worden nooit overschreven. Geen toegang tot test/debug/whitelist.
-Downloadresultaten zijn niet geverifieerd door de ontwikkelomgeving.
+- De officiële Arylic downloadlijst publiceert MCU-bestanden, niet de netwerk-
+  firmware. WiiM OTA API's zijn als bron geregistreerd, maar bieden voor zover
+  vastgesteld geen openbaar firmwarecatalogus. Het Lab doet geen queryparameter-
+  of identifier-enumeratie.
 
 ## Logs en beheer
 
@@ -111,11 +139,16 @@ docker logs --tail 50 openlinkplay-lab-web
 Productie-inventaris: wifi_audio_image, wifi_audio_image_v2,
 wifi_audio_image_mcu en wifi_audio_image_dsp. Test/debug/crypt/whitelist en
 niet-gemirrorde items zijn alleen metadata. Analyse ondersteunt
-little-endian SquashFS 4 tot 128 MiB per bestand, maximaal 32 MiB per geselecteerd
-rootfs-bestand. Geen decryptie of checks omzeilen. Genormaliseerde .rodata
+little-endian SquashFS 4 tot 128 MiB, pakketten tot 768 MiB; maximaal 2 GiB
+getelde expansie, 10.000 entries, vijf nestingniveaus, 64 ELF-artifacts en
+32 MiB per geselecteerd ELF-bestand. UBI/UBIFS heeft extra subprocesslimieten.
+Een CPIO/UBIFS-inventaris is geen volledigheids- of integriteitsgarantie.
+Geen decryptie of checks omzeilen. Genormaliseerde .rodata
 negeert alleen uniek gevonden WMRM-builddatum en -tijd. Versie-extractie is
 heuristisch. 'analyzed' betekent onderzocht, niet WMRM aangetroffen.
 
 `python -m unittest discover -s tests -v` gebruikt synthetische fixtures,
-mockdownloads en lokale ELF-bestanden. Image-build via GitHub Actions; de
-hardware- en Unraid-deploymenttest blijft een aparte stap.
+mockdownloads, lokale ELF-bestanden, een genest xz/tar/CPIO-pakket en
+synthetische ZIP. De CI test ook mkfs.ubifs/ubinize met ubi-reader.
+De daadwerkelijke openbare downloads, hardware- en Unraid-deploymenttest
+blijven aparte stappen.

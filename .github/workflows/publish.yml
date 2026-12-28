@@ -18,7 +18,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get update && sudo apt-get install -y squashfs-tools binutils util-linux gcc
+      - run: sudo apt-get update && sudo apt-get install -y squashfs-tools binutils util-linux gcc mtd-utils xz-utils zstd
+      - run: pip install ubi-reader==0.8.16
       - run: python -m unittest discover -s tests -v
       - name: Check dashboard script
         run: |
@@ -36,7 +37,7 @@ jobs:
           images: ghcr.io/sin7ek/openlinkplay-lab
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=0.2.0,enable={{is_default_branch}}
+            type=raw,value=0.3.0,enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=ref,event=tag
       - uses: docker/build-push-action@v6

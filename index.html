@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.2.0</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.0</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -61,7 +61,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <nav><button class="active" data-tab="overview">Overzicht</button><button data-tab="firmware">Firmware</button><button data-tab="wmrm">WMRM-codegroepen</button><button data-tab="compare">Vergelijken</button><button data-tab="components">Componenten</button><button data-tab="ota">OTA &amp; imports</button></nav>
 <section id="overview">
 <div class="bars"><div class="panel"><div class="mini"><h2>Firmwarefamilies</h2><div class="small">Aantal bronverwijzingen</div></div><div id="families"></div></div>
-<div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a></div></div></div>
+<div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a><a class="button" href="/export/package-scans.json">Pakketanalyse JSON</a></div></div></div>
 </section>
 <section id="firmware" class="panel hidden">
 <div class="toolbar"><input id="query" placeholder="Zoek firmwarefamilie, project, datum of SHA-256"><select id="state"><option value="">Alle statussen</option><option>analyzed</option><option>queued</option><option>partial</option><option>unsupported</option><option>error</option></select><select id="version"><option value="">Alle WMRM-versies</option></select><button id="refresh">Vernieuwen</button></div>
@@ -78,11 +78,12 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <section id="components" class="panel hidden"><h2>Componenten en afhankelijkheden</h2><div class="toolbar"><input id="componentFilter" placeholder="Zoek component, familie of DT_NEEDED"><button id="componentRefresh">Vernieuwen</button></div><p id="componentCount" class="small"></p><div id="componentTable" class="tablewrap"></div></section>
 <section id="ota" class="panel hidden">
 <h2>OTA-bronnen en nieuwe firmware</h2><p class="small">Openbare bronverwijzingen; actuele beschikbaarheid moet nog worden getest. Download alleen expliciet gepubliceerde bestanden. Geen firmware-installatie, geen automatische scans van cloud-API's.</p>
-<div class="tablewrap sources-list" id="otaTable"></div>
+<div class="toolbar"><input id="otaFilter" placeholder="Zoek bron, platform, SoC of versie"><select id="otaKind"><option value="">Alle typen</option><option value="quasar">Quasar firmware</option><option value="metadata">Manifest / metadata</option><option value="document">Hardware-documenten</option><option value="mcu">MCU</option><option value="package">Firmware</option><option value="api">API-leads</option></select><button id="otaRefresh">Vernieuw status</button></div>
+<p class="small" id="otaSummary"></p><div class="tablewrap sources-list" id="otaTable"></div>
 <h3>Download op Tower</h3><p class="small">Selecteer een directe download; kopieer het commando naar de Unraid-terminal. De aparte, eenmalige container heeft alleen toegang tot de importmap. Het analyseproces blijft offline.</p>
-<div class="toolbar"><select id="otaSelect" class="wide"></select><button id="otaCopy">Kopieer downloadcommando</button><button id="otaProbeCopy">Kopieer testcommando</button><button id="otaAllCopy">Kopieer alle directe downloads</button></div>
+<div class="toolbar"><select id="otaSelect" class="wide"></select><button id="otaCopy">Kopieer downloadcommando</button><button id="otaProbeCopy">Kopieer testcommando</button><button id="otaAllCopy">Download alles (commando)</button><button id="otaQuasarCopy">Quasar + manifests</button><button id="otaA98Copy">A98-prioriteit</button><button id="otaDocsCopy">Hardware-documentatie</button><button id="otaMirrorCopy">Quasar-mirror</button></div>
 <pre id="otaCommand">Selecteer een bron.</pre><div id="otaMessage" class="small" role="status"></div>
-<h3>Eigen firmware importeren</h3><p>Kopieer een firmwarebestand naar <code>/mnt/blackpool/openlinkplay/imports/</code>. De volgende indexronde ziet het automatisch. ZIP/RAR-pakketten worden geregistreerd maar niet uitgepakt; zet een uitgepakt image apart in de map. Onbekende formaten worden als unsupported gemarkeerd.</p>
+<h3>Eigen firmware importeren</h3><p>Kopieer een firmwarebestand naar <code>/mnt/blackpool/openlinkplay/imports/</code>. De volgende indexronde ziet het automatisch. ZIP, tar, xz, gzip, zstd, CPIO/SWUpdate en leesbare UBI/UBIFS worden statisch onderzocht. RAR, Android sparse, ext en versleutelde/onbekende delen blijven zichtbaar als niet gedecodeerd. Hardware-PDF’s, foto’s en catalogusmetadata worden gearchiveerd, niet uitgevoerd.</p>
 <div class="toolbar"><button id="importRefresh">Vernieuw imports</button></div><div class="tablewrap" id="importTable"></div>
 </section>
 </main>
@@ -126,6 +127,13 @@ function openDetail(title){set('detailTitle',title);clear('detailBody');if(!$('d
 function paragraph(parent,label,value){const p=node('div');p.append(node('span',label+'  ','small'),node('span',value??'—','mono'));parent.append(p)}
 async function detail(digest){const body=openDetail('Firmware / '+short(digest));try{const d=await api('/api/image/'+digest);paragraph(body,'SHA-256',d.sha);paragraph(body,'Status',d.state);paragraph(body,'SquashFS-offset',d.rootfs_offset!=null?d.rootfs_offset+' / 0x'+d.rootfs_offset.toString(16):'—');paragraph(body,'Rootfs SHA-256',d.rootfs_sha);body.append(node('p',d.detail||''));
  body.append(node('h3','Geregistreerde bronnen'));for(const s of d.sources)body.append(node('pre',s.key+'\n'+(s.products||'Onbekend project')));
+ if(d.package_scan?.formats?.length){
+ const p=d.package_scan;body.append(node('h3','Pakketstructuur'));paragraph(body,'Formaten',p.formats.join(', '));paragraph(body,'Items',p.visited);paragraph(body,'Overgeslagen',p.omitted);paragraph(body,'Uitgepakt (bytes)',num(p.expanded_bytes));
+ if(p.errors?.length)body.append(node('pre',p.errors.join('\n')));
+ const members=node('details');members.append(node('summary','Bestandsinventaris ('+p.entries.length+')'));const wrap=node('div',null,'tablewrap');members.append(wrap);body.append(members);
+ const useful=p.entries.filter(x=>x.format!=='file'&&x.format!=='opaque');table(wrap,['Pad','Formaat','Bytes'],useful.slice(0,250),x=>[x.path,x.format,num(x.size)]);
+ members.append(node('p','Volledige bestandsinventaris in Pakketanalyse JSON-export.','small'));
+ }
  body.append(node('h3','uImage-headers'),node('pre',JSON.stringify(d.headers,null,2)),node('h3','WMRM en bijbehorende componenten'));
  for(const a of d.artifacts){const item=node('details');item.append(node('summary',a.path+' · '+(a.version?'v'+a.version:'—')+' · '+(a.arch||'—')));const box=node('div');for(const k of ['sha','size','build','text_sha','rodata_sha','normalized_rodata_sha'])paragraph(box,k,a[k]);box.append(node('h3','ELF metadata'),node('pre',JSON.stringify({sections:a.sections,symbols:a.symbols,functions:a.functions,needed:a.needed},null,2)));item.append(box);body.append(item)}
  if(!d.artifacts.length)body.append(node('p','Geen geselecteerde componenten gevonden.','small'))
@@ -166,20 +174,35 @@ $('cmpRun').onclick=async()=>{lastComparison=null;$('cmpExport').disabled=true;c
 $('cmpComponent').onchange=populateCmpImages;$('cmpReload').onclick=()=>loadComponents(true);$('cmpChanged').onchange=renderComparison;
 $('cmpExport').onclick=()=>{if(!lastComparison)return;const u=URL.createObjectURL(new Blob([JSON.stringify(lastComparison,null,2)],{type:'application/json'})),a=node('a');a.href=u;a.download='elf-comparison.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
 $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>loadComponents();
-let otaRows=[];
+let otaRows=[],harvestRows={};
+const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:latest python /app/ota.py '+action+' '+id}
-function showOtaCommand(action,id){const cmd=otaCommand(action,id);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
-async function copyOta(action,id){const command=showOtaCommand(action,id);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
-async function loadOta(){
- try{otaRows=await api('/api/ota-sources');table($('otaTable'),['Bron','Type','Bewijs / status','Links'],otaRows,x=>[x.name,x.kind,x.evidence,(()=>{const d=node('div');d.append(externalLink(x.source,'Bron'),node('span',' · '),externalLink(x.url,'Endpoint / bestand'));return d})()]);$('otaSelect').replaceChildren(...otaRows.filter(x=>['mcu','package'].includes(x.kind)).map(x=>new Option(x.name,x.id)));showOtaCommand('download',$('otaSelect').value);await loadImports()}catch(e){set('otaTable',e.message)}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.0 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
+async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
+function renderOta(){
+ const q=$('otaFilter').value.toLowerCase(),kind=$('otaKind').value;
+ const filtered=otaRows.filter(x=>(!kind||x.kind===kind)&&JSON.stringify(x).toLowerCase().includes(q));
+ const files=otaRows.filter(downloadable),quasar=files.filter(x=>x.kind==='quasar');
+ const present=files.filter(x=>harvestRows[x.id]?.sha).length,verified=quasar.filter(x=>harvestRows[x.id]?.status==='catalog SHA-256 verified').length;
+ set('otaSummary',num(present)+' / '+num(files.length)+' directe bestanden geïndexeerd · '+verified+' / '+quasar.length+' Quasar hashes geverifieerd · '+(quasar.reduce((a,x)=>a+x.size,0)/1e9).toFixed(2)+' GB Quasar firmware');
+ table($('otaTable'),['Bron / platform','Type','Omvang','Importstatus','Bewijs / links'],filtered,x=>[
+ x.name+(x.soc?' · '+x.soc:''),x.kind,x.size?(x.size/1048576).toFixed(1)+' MiB':'—',tag(downloadable(x)?harvestRows[x.id]?.status||'Niet geïndexeerd':'Alleen verwijzing'),(()=>{const d=node('div');d.append(node('div',x.evidence,'small'),externalLink(x.source,'Bron'),node('span',' · '),externalLink(x.url,'Bestand / endpoint'));if(x.mirror)d.append(node('span',' · '),externalLink(x.mirror,'Mirror'));return d})()]);
 }
-async function loadImports(){try{const items=await api('/api/imports');table($('importTable'),['Bestand','Bytes','SHA-256','Analyse'],items,x=>[x.key,num(x.size),short(x.sha),tag(x.analysis)],x=>detail(x.sha))}catch(e){set('importTable',e.message)}}
+async function loadOta(){
+ try{otaRows=await api('/api/ota-sources');harvestRows=Object.fromEntries((await api('/api/harvest')).map(x=>[x.id,x]));renderOta();const sel=$('otaSelect'),prev=sel.value;sel.replaceChildren(...otaRows.filter(downloadable).map(x=>new Option(x.name,x.id)));if(prev)sel.value=prev;showOtaCommand('download','all');await loadImports()}catch(e){set('otaTable',e.message)}
+}
+async function loadImports(){try{const items=await api('/api/imports');table($('importTable'),['Bestand','Platform / product','Bytes','SHA-256','Analyse'],items,x=>[x.key,x.products,num(x.size),short(x.sha),tag(x.analysis)],x=>{if(x.analysis!=='document')detail(x.sha);else{const b=openDetail('Document / '+short(x.sha));paragraph(b,'Bestand',x.key);paragraph(b,'SHA-256',x.sha);paragraph(b,'Product',x.products);if(x.url)b.append(externalLink(x.url,'Open oorspronkelijke bron'));}})}catch(e){set('importTable',e.message)}}
+$('otaFilter').oninput=renderOta;$('otaKind').onchange=renderOta;$('otaRefresh').onclick=loadOta;
 $('otaSelect').onchange=()=>showOtaCommand('download',$('otaSelect').value);
 $('otaCopy').onclick=()=>copyOta('download',$('otaSelect').value);
 $('otaProbeCopy').onclick=()=>copyOta('probe','all');
 $('otaAllCopy').onclick=()=>copyOta('download','all');
-$('importRefresh').onclick=loadImports;
+$('otaQuasarCopy').onclick=()=>copyOta('download','quasar');
+$('otaA98Copy').onclick=()=>copyOta('download','a98');
+$('otaDocsCopy').onclick=()=>copyOta('download','docs');
+$('otaMirrorCopy').onclick=()=>copyOta('download','quasar',true);
+$('importRefresh').onclick=loadOta;
 $('close').onclick=()=>$('detail').close();$('prev').onclick=()=>{offset=Math.max(0,offset-50);loadImages()};$('next').onclick=()=>{offset+=50;loadImages()};$('refresh').onclick=loadImages;
 let timer;for(const id of ['query','state','version'])$(id).addEventListener(id==='query'?'input':'change',()=>{clearTimeout(timer);timer=setTimeout(()=>{offset=0;loadImages()},220)});
 stats();setInterval(()=>{stats();if(active==='firmware')loadImages();if(active==='wmrm')loadGroups()},10000);

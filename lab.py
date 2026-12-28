@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, parse_qs, unquote
 import zlib
-from ota import SOURCES
+from ota import SOURCES, target_name
+from package_scan import Scan, format_of, MAX_INPUT
 
 ARCHIVE = Path(os.environ.get("LAB_ARCHIVE", "/archive"))
 DB = Path(os.environ.get("LAB_DB", "/db/lab.sqlite"))
@@ -27,7 +28,7 @@ WORKERS = max(1, min(8, int(os.environ.get("LAB_WORKERS", "4"))))
 POLL = max(20, int(os.environ.get("LAB_POLL_SECONDS", "300")))
 MAX_IMAGE = 128 * 1024**2
 MAX_MEMBER = 32 * 1024**2
-VERSION = 2
+VERSION = 3
 SCOPE = {"wifi_audio_image", "wifi_audio_image_v2", "wifi_audio_image_mcu", "wifi_audio_image_dsp"}
 WMRM_NAMES = re.compile(r"^(libwmrm\.so(?:\..*)?|wmrmplayer|multiplayer|a01controller|rootApp|libmvmsg\.so(?:\..*)?|liblpml_alsa\.so(?:\..*)?|liblpresample\.so(?:\..*)?)$")
 SYMBOLS = re.compile(r"wmrm_|WMRM|clock_(?:client|server)_loop|req_(?:play|ctrl)ts_adjust|DoSkew|GetRenderPTS|ExcessiveDriftCheck|EnPackage(?:PCM|MP3)|SwitchEncoder", re.I)
@@ -45,7 +46,7 @@ CREATE INDEX IF NOT EXISTS sources_sha ON sources(sha);
 CREATE TABLE IF NOT EXISTS images(
  sha TEXT PRIMARY KEY,size INTEGER NOT NULL, state TEXT NOT NULL,
  analyzer INTEGER NOT NULL DEFAULT 0, rootfs_offset INTEGER, rootfs_size INTEGER,
- rootfs_sha TEXT, headers TEXT, detail TEXT, updated TEXT
+ rootfs_sha TEXT, headers TEXT, detail TEXT, updated TEXT, package_scan TEXT DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS artifacts(
  image_sha TEXT NOT NULL,path TEXT NOT NULL,sha TEXT NOT NULL,size INTEGER,
@@ -86,6 +87,8 @@ def migrate(c):
     columns = {r[1] for r in c.execute("PRAGMA table_info(artifacts)")}
     if "functions" not in columns:
         c.execute("ALTER TABLE artifacts ADD COLUMN functions TEXT DEFAULT '[]'")
+    if "package_scan" not in {r[1] for r in c.execute("PRAGMA table_info(images)")}:
+        c.execute("ALTER TABLE images ADD COLUMN package_scan TEXT DEFAULT '{}'")
     c.commit()
 
 def set_meta(c, key, value):
@@ -126,18 +129,20 @@ def imported_files():
     root = ARCHIVE / "imports"
     if not root.is_dir() or root.is_symlink(): return
     for p in sorted(root.iterdir()):
-        if p.is_symlink() or not p.is_file() or p.name.startswith(".") or p.name.endswith((".part", ".json")): continue
+        if p.is_symlink() or not p.is_file() or p.name.startswith(".") or p.name.endswith(".part") or (p.name.endswith(".json") and not p.name.endswith(".meta.json")): continue
         if not re.fullmatch(r"[A-Za-z0-9_. +()-]{1,220}", p.name): continue
-        if p.suffix.lower() not in (".img",".bin",".zip",".rar",".uimage",".fw",".ota",".squashfs") and not image_family(p.name): continue
+        if not p.name.endswith(".meta.json") and p.suffix.lower() not in (".img",".bin",".zip",".rar",".uimage",".fw",".ota",".squashfs",".tar",".gz",".xz",".tgz",".cpio",".swu",".ubi",".ubifs",".elf",".so",".pdf",".png",".jpg",".jpeg") and not image_family(p.name): continue
         yield p
 
 def inventory(c):
     prod = ARCHIVE / "catalogs/s3-production-inventory.csv"
     full = ARCHIVE / "catalogs/s3-full-inventory.csv"
-    if not prod.is_file():
+    production = {}
+    if prod.is_file():
+        with prod.open(newline="", encoding="utf-8-sig") as f:
+            production = {r["key"]: r for r in csv.DictReader(f)}
+    elif not (ARCHIVE / "imports").is_dir() or c.execute("SELECT 1 FROM sources WHERE key NOT LIKE 'imports/%' LIMIT 1").fetchone():
         raise FileNotFoundError(f"Production inventory missing: {prod}")
-    with prod.open(newline="", encoding="utf-8-sig") as f:
-        production = {r["key"]: r for r in csv.DictReader(f)}
     all_rows = dict(production)
     if full.is_file():
         with full.open(newline="", encoding="utf-8-sig") as f:
@@ -193,8 +198,10 @@ def inventory(c):
         st = p.stat()
         prior = old.get(key)
         digest = prior["sha"] if prior and prior["sha"] and prior["mtime_ns"] == st.st_mtime_ns and prior["size"] == st.st_size else hash_file(p)
-        family = image_family(p.name) or "import"
-        # A ZIP/RAR or opaque package remains in the index, but is not executed/unpacked automatically.
+        doc = p.suffix.lower() in (".pdf",".png",".jpg",".jpeg") or p.name.endswith(".meta.json")
+        family = None if doc else image_family(p.name) or "import"
+        release = None
+        product = "Public documentation" if doc else "Local import"
         url = ""
         receipt = p.with_name(p.name + ".json")
         if receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 8192:
@@ -205,17 +212,23 @@ def inventory(c):
                     parsed = urlparse(candidate)
                     if parsed.scheme == "https" and not parsed.query and not parsed.fragment and not parsed.username:
                         url = candidate[:2048]
+                    item=next((x for x in SOURCES if x.get("id")==meta.get("id") and x["url"]==url and target_name(x)==p.name),None)
+                    if item and (not item.get("sha256") or item["sha256"]==digest):
+                        if not doc: family=item.get("platform") or family
+                        release=item.get("release")
+                        product=item.get("product") or item["name"]
             except (OSError,ValueError,TypeError,AttributeError): pass
         c.execute("INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (key,st.st_size,datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),"",url,1,"present",digest,st.st_mtime_ns,family,None,"Local import"))
-        c.execute("INSERT OR IGNORE INTO images(sha,size,state) VALUES (?,?,?)",(digest,st.st_size,"queued"))
-        image_paths.setdefault(digest,p)
+                  (key,st.st_size,datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),"",url,1,"present",digest,st.st_mtime_ns,family,release,product))
+        if not doc:
+            c.execute("INSERT OR IGNORE INTO images(sha,size,state) VALUES (?,?,?)",(digest,st.st_size,"queued"))
+            image_paths.setdefault(digest,p)
     c.execute("DELETE FROM artifacts WHERE image_sha NOT IN (SELECT sha FROM sources WHERE family IS NOT NULL AND state='present')")
     c.execute("DELETE FROM images WHERE sha NOT IN (SELECT sha FROM sources WHERE family IS NOT NULL AND state='present')")
     set_meta(c,"last_inventory",now())
     set_meta(c,"phase","analyzing")
     c.commit()
-    print(f"Inventory: {len(all_rows)} records, {len(image_paths)} unique production uImages",flush=True)
+    print(f"Inventory: {len(all_rows)} records, {len(image_paths)} unique firmware images/packages",flush=True)
     return image_paths
 
 def uimage_headers(data):
@@ -353,7 +366,7 @@ def candidate_members(lines):
         if WMRM_NAMES.fullmatch(PurePosixPath(path).name): members.append(path)
     return sorted(set(members))[:64]
 
-def analyze(digest,path):
+def analyze_squashfs(digest,path):
     result=dict(sha=digest,state="error",rootfs_offset=None,rootfs_size=None,rootfs_sha=None,headers=[],detail="",artifacts=[])
     try:
         if path.stat().st_size>MAX_IMAGE: raise RuntimeError("Image exceeds configured 128 MiB limit")
@@ -396,14 +409,48 @@ def analyze(digest,path):
         result["detail"]=str(e)
     return result
 
+def analyze(digest,path):
+    # Preserve the A31/uImage path and its existing fingerprints.
+    with path.open("rb") as f: kind=format_of(f.read(1100))
+    if kind in {"uimage","squashfs"} or (kind=="opaque" and path.stat().st_size<=MAX_IMAGE and image_family(path.name)):
+        return analyze_squashfs(digest,path)
+    result=dict(sha=digest,state="error",rootfs_offset=None,rootfs_size=None,rootfs_sha=None,headers=[],detail="",artifacts=[],package_scan={})
+    try:
+        if path.stat().st_size>MAX_INPUT: raise ValueError("Input exceeds 768 MiB")
+        if hash_file(path)!=digest: raise ValueError("Image changed after indexing; retry inventory")
+        WORK.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="package-",dir=WORK) as tmpdir:
+            def nested_squashfs(p,name):
+                # Existing bounded tools and fingerprints; only internal temporary files.
+                r=analyze_squashfs(hash_file(p),p)
+                if r["rootfs_offset"] is None: return None
+                for a in r["artifacts"]: a["path"]=name+"!/"+a["path"]
+                return r
+            scanner=Scan(Path(tmpdir),artifact,nested_squashfs)
+            scanner.file(path,path.name)
+            report=scanner.report()
+            result["package_scan"]=report
+            result["artifacts"]=scanner.artifacts
+            found=any(a["version"] or a["symbols"] or PurePosixPath(a["path"]).name.startswith("libwmrm.so") for a in scanner.artifacts)
+            decoded=bool(set(report["formats"])-{"opaque","rar","android-sparse","ext-filesystem","zstd","zip","xz","gzip","cpio","tar","ubi","ubifs"})
+            # A successfully enumerated archive is useful even if no target ELF was found.
+            decoded=decoded or report["visited"]>1 or bool(result["artifacts"])
+            result["state"]="partial" if decoded and (report["errors"] or report["unknown"]) else "analyzed" if decoded else "unsupported"
+            result["detail"]=f"{', '.join(report['formats'])}; {report['visited']} entries; "+("WMRM evidence found" if found else "No WMRM evidence in inspected members")
+            if report["errors"]: result["detail"]+="; "+str(len(report["errors"]))+" limits/errors (see package report)"
+    except (OSError,ValueError,RuntimeError,struct.error,subprocess.TimeoutExpired) as exc:
+        result["detail"]=str(exc)
+    return result
+
+
 def save_result(c,r):
     c.execute("DELETE FROM artifacts WHERE image_sha=?",(r["sha"],))
     for a in r["artifacts"]:
         c.execute("INSERT INTO artifacts(image_sha,path,sha,size,arch,version,build,text_sha,rodata_sha,normalized_rodata_sha,sections,symbols,needed,functions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(
             r["sha"],a["path"],a["sha"],a["size"],a["arch"],a["version"],a["build"],a["text_sha"],a["rodata_sha"],
             a["normalized_rodata_sha"],json.dumps(a["sections"]),json.dumps(a["symbols"]),json.dumps(a["needed"]),json.dumps(a["functions"])))
-    c.execute("UPDATE images SET state=?,analyzer=?,rootfs_offset=?,rootfs_size=?,rootfs_sha=?,headers=?,detail=?,updated=? WHERE sha=?",
-              (r["state"],VERSION,r["rootfs_offset"],r["rootfs_size"],r["rootfs_sha"],json.dumps(r["headers"]),r["detail"],now(),r["sha"]))
+    c.execute("UPDATE images SET state=?,analyzer=?,rootfs_offset=?,rootfs_size=?,rootfs_sha=?,headers=?,detail=?,updated=?,package_scan=? WHERE sha=?",
+              (r["state"],VERSION,r["rootfs_offset"],r["rootfs_size"],r["rootfs_sha"],json.dumps(r["headers"]),r["detail"],now(),json.dumps(r.get("package_scan",{})),r["sha"]))
     c.commit()
 
 def worker(once=False,retry=False):
@@ -438,7 +485,7 @@ def rows(c,sql,args=()):
     return [dict(r) for r in c.execute(sql,args)]
 
 def compare_artifacts(c,left,right,component):
-    if not all(re.fullmatch("[0-9a-f]{64}", x) for x in (left,right)) or not WMRM_NAMES.fullmatch(component):
+    if not all(re.fullmatch("[0-9a-f]{64}", x) for x in (left,right)) or not re.fullmatch(r"[A-Za-z0-9_.+ -]{1,220}",component):
         raise ValueError("Invalid comparison")
     def select(digest):
         found = [dict(r) for r in c.execute("SELECT * FROM artifacts WHERE image_sha=?", (digest,))
@@ -480,7 +527,7 @@ def stats(c):
         "families":rows(c,"SELECT family,count(*) AS references_count,count(DISTINCT sha) AS unique_images,min(release) AS first_release,max(release) AS last_release FROM sources WHERE family IS NOT NULL AND state='present' GROUP BY family ORDER BY references_count DESC,family"),
         "versions":rows(c,"SELECT version,count(DISTINCT sha) AS binaries,count(DISTINCT text_sha) AS code_groups FROM artifacts WHERE version IS NOT NULL GROUP BY version ORDER BY version")}
 
-IMAGE_SELECT = """SELECT i.*, (SELECT group_concat(DISTINCT family) FROM sources s WHERE s.sha=i.sha) AS families,
+IMAGE_SELECT = """SELECT i.sha,i.size,i.state,i.analyzer,i.rootfs_offset,i.rootfs_size,i.rootfs_sha,i.headers,i.detail,i.updated, (SELECT group_concat(DISTINCT family) FROM sources s WHERE s.sha=i.sha) AS families,
  (SELECT group_concat(DISTINCT products) FROM sources s WHERE s.sha=i.sha AND products!='') AS products,
  (SELECT min(release) FROM sources s WHERE s.sha=i.sha) AS release,
  (SELECT count(*) FROM sources s WHERE s.sha=i.sha) AS refs,
@@ -516,7 +563,23 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=="/api/components":
                     return self.js(rows(c,"SELECT a.path,a.sha,a.image_sha,a.arch,a.version,a.build,a.text_sha,a.needed,(SELECT group_concat(DISTINCT family) FROM sources WHERE sha=a.image_sha) AS families FROM artifacts a ORDER BY a.path,a.image_sha"))
                 if u.path=="/api/imports":
-                    return self.js(rows(c,"SELECT key,size,sha,url,modified,family,(SELECT state FROM images WHERE sha=sources.sha) AS analysis FROM sources WHERE key LIKE 'imports/%' ORDER BY modified DESC"))
+                    return self.js(rows(c,"SELECT key,size,sha,url,modified,family,products,release,coalesce((SELECT state FROM images WHERE sha=sources.sha),'document') AS analysis FROM sources WHERE key LIKE 'imports/%' ORDER BY modified DESC"))
+                if u.path=="/api/harvest":
+                    imports={x["key"]:x for x in rows(c,"SELECT key,size,sha,url FROM sources WHERE key LIKE 'imports/%'")}
+                    result=[]
+                    for item in SOURCES:
+                        if item["kind"] not in {"quasar","document","mcu","package","metadata"}: continue
+                        entry=imports.get("imports/"+target_name(item))
+                        status="not imported"
+                        if entry:
+                            status="catalog SHA-256 verified" if item.get("sha256")==entry["sha"] else "hash mismatch" if item.get("sha256") else "present (local hash)"
+                        result.append(dict(id=item["id"],status=status,sha=entry["sha"] if entry else None))
+                    return self.js(result)
+                if u.path=="/export/package-scans.json":
+                    result=rows(c,"SELECT sha,state,detail,package_scan FROM images WHERE package_scan NOT IN ('{}','') ORDER BY sha")
+                    for item in result: item["package_scan"]=json.loads(item["package_scan"])
+                    return self.send(json.dumps(result,ensure_ascii=True).encode(),filename="package-scans.json")
+
                 if u.path=="/export/artifacts.json":
                     result=rows(c,"SELECT * FROM artifacts ORDER BY image_sha,path")
                     for a in result:
@@ -549,6 +612,7 @@ class Handler(BaseHTTPRequestHandler):
                     for a in result["artifacts"]:
                         for key in ("sections","symbols","needed","functions"): a[key]=json.loads(a.get(key) or "null")
                     result["headers"]=json.loads(result["headers"] or "[]")
+                    result["package_scan"]=json.loads(c.execute("SELECT package_scan FROM images WHERE sha=?",(digest,)).fetchone()[0] or "{}")
                     return self.js(result)
                 if u.path=="/api/group":
                     digest=q.get("sha",[""])[0]
