@@ -1,4 +1,7 @@
 import gzip
+import csv
+import threading
+import urllib.request
 import hashlib
 import importlib.util
 import io
@@ -18,6 +21,7 @@ from unittest.mock import patch
 import lab
 import ota
 from package_scan import format_of, safe_name, lpf2_header, LPF2_HEADER, LPF2_RECORD
+from deep_scan import elf_metadata, fdt_metadata, find_fdts, FDT_MAGIC
 
 def cpio_entry(name,data,mode=stat.S_IFREG|0o644):
     name=name.encode()+b"\0"
@@ -35,6 +39,18 @@ def lpf2(platform,parts):
                          hashlib.sha1(payload).hexdigest().encode(),offset,len(payload))
         offset+=len(payload)
     return bytes(header)+b"".join(payload for _,payload in parts)
+
+def example_fdt():
+    strings=b"model\0compatible\0reg\0status\0"
+    def token(n):return struct.pack(">I",n)
+    def padded(b):return b+b"\0"*((-len(b))%4)
+    def begin(name):return token(1)+padded(name.encode()+b"\0")
+    def prop(name,value):return token(3)+struct.pack(">II",len(value),strings.index(name.encode()+b"\0"))+padded(value)
+    structure=(begin("")+prop("model",b"Example A98\0")+prop("compatible",b"test,soc\0")+begin("soc")+begin("i2s@1000")+
+               prop("compatible",b"test,i2s\0")+prop("reg",struct.pack(">II",4096,256))+prop("status",b"okay\0")+
+               token(2)+token(2)+token(2)+token(9))
+    so=56;st=so+len(structure);total=st+len(strings)
+    return struct.pack(">10I",0xd00dfeed,total,so,st,40,17,16,0,len(strings),len(structure))+bytes(16)+structure+strings
 
 class Packages(unittest.TestCase):
     def setUp(self):
@@ -158,6 +174,53 @@ class Packages(unittest.TestCase):
         self.assertTrue(r["package_scan"]["errors"])
         self.assertEqual(r["artifacts"],[])
 
+    def test_deep_elf_and_config_metadata(self):
+        elf=Path("/bin/true").read_bytes()
+        meta=elf_metadata(elf)
+        self.assertEqual(meta["sha256"],lab.sha(elf))
+        self.assertEqual(meta["text_sha256"],lab.elf_info(elf)[1][".text"]["sha256"])
+        self.assertIn("libc.so.6",meta["needed"])
+        self.assertEqual(meta["dynamic_status"],"parsed")
+        # No section table: dependencies must still be readable from program headers.
+        stripped=bytearray(elf)
+        if stripped[4]==2:
+            stripped[40:48]=bytes(8);stripped[60:64]=bytes(4)
+        else:
+            stripped[32:36]=bytes(4);stripped[48:52]=bytes(4)
+        m=elf_metadata(stripped)
+        self.assertEqual(m["needed"],meta["needed"])
+        self.assertIsNone(m["text_sha256"])
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,"w") as z:
+            z.writestr("system/vendor/quasar/quasar_launcher2",elf)
+            z.writestr("unexpected/resource.dat",elf)
+            z.writestr("usr/bin/linkplay.sh",b"#!/bin/sh\n# linkplay secret_example")
+        r=self.analyze("deep.zip",stream.getvalue())
+        p=r["package_scan"]
+        self.assertEqual(p["deep_elf_count"],2)
+        self.assertEqual(len(r["artifacts"]),1)
+        self.assertIn("quasar_launcher2",r["artifacts"][0]["path"])
+        c=next(e["config"] for e in p["entries"] if "config" in e)
+        self.assertEqual(c["hints"],["Linkplay"])
+        self.assertNotIn("secret_example",json.dumps(p))
+
+    def test_fdt_and_kernel_detection(self):
+        dtb=example_fdt();info=fdt_metadata(dtb)
+        self.assertEqual(info["root"]["model"],["Example A98"])
+        self.assertEqual(info["nodes"][0]["path"],"/soc/i2s@1000")
+        self.assertEqual(info["nodes"][0]["reg"],[4096,256])
+        self.assertEqual(find_fdts(b"wrapper"+dtb+dtb)[1]["offset"],7+len(dtb))
+        self.assertEqual(find_fdts(dtb[:20]),[])
+        bad=bytearray(dtb);struct.pack_into(">I",bad,8,0xffffffff)
+        self.assertEqual(find_fdts(bad),[])
+        kernel=bytearray(128);kernel[0x24:0x28]=b"\x18\x28\x6f\x01"
+        r=self.analyze("dtb.zip",lpf2("A98",[("kernel",bytes(kernel)),("dtb",b"prefix"+dtb)]))
+        self.assertIn("arm-zimage",r["package_scan"]["formats"])
+        self.assertEqual(r["package_scan"]["device_tree_count"],1)
+        dtb_entry=next(e for e in r["package_scan"]["entries"] if "device_trees" in e)
+        self.assertEqual(dtb_entry["device_trees"][0]["offset"],6)
+        self.assertEqual(format_of(dtb),"dtb")
+
     def test_bad_container_and_limits(self):
         r=self.analyze("bad.zip",b"PK\x03\x04bad")
         self.assertEqual(r["state"],"unsupported")
@@ -183,16 +246,32 @@ class Packages(unittest.TestCase):
         report=json.loads(c.execute("SELECT package_scan FROM images").fetchone()[0])
         self.assertIn("elf",report["formats"])
         c.close()
+        server=lab.ThreadingHTTPServer(("127.0.0.1",0),lab.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/export/deep-elf.csv",timeout=5) as response:
+                exported=list(csv.DictReader(io.StringIO(response.read().decode())))
+            self.assertEqual(len(exported),1)
+            self.assertEqual(exported[0]["sha256"],lab.hash_file(image))
+            self.assertIn("libc.so.6",exported[0]["needed"])
+        finally:server.shutdown();server.server_close();t.join()
     @unittest.skipUnless(shutil.which("mkfs.ubifs") and importlib.util.find_spec("ubireader"),"UBI tools not installed")
     def test_real_ubifs_and_ubi(self):
         root=self.root/"root";(root/"lib").mkdir(parents=True)
         elf=Path("/bin/true").read_bytes();(root/"lib/libwmrm.so").write_bytes(elf)
         (root/"lib/unsafe").symlink_to("/db")
+        (root/"unusual").mkdir();(root/"unusual/data.bin").write_bytes(elf)
+        (root/"unusual/config.dtb").write_bytes(example_fdt())
+        (root/"unusual/linkplay.sh").write_bytes(b"linkplay secret_test")
         fs=self.root/"fs.ubifs"
         subprocess.run(["mkfs.ubifs","-r",str(root),"-m","2048","-e","126976","-c","32","-o",str(fs)],check=True)
         r=lab.analyze(lab.hash_file(fs),fs)
         self.assertEqual(r["artifacts"][0]["sha"],lab.sha(elf),r)
         self.assertIn("ubifs",r["package_scan"]["formats"])
+        self.assertEqual(r["package_scan"]["deep_elf_count"],2)
+        self.assertEqual(r["package_scan"]["device_tree_count"],1)
+        self.assertNotIn("secret_test",json.dumps(r["package_scan"]))
+        self.assertTrue(any("config" in e for e in r["package_scan"]["entries"]))
         if shutil.which("ubinize"):
             conf=self.root/"ubi.ini";conf.write_text(f"[rootfs]\nmode=ubi\nimage={fs}\nvol_id=0\nvol_type=dynamic\nvol_name=rootfs\nvol_size=4MiB\n")
             ubi=self.root/"fs.ubi"

@@ -172,7 +172,7 @@ def download(item, directory, mirror=False):
     fd, temp = tempfile.mkstemp(prefix=".download-",suffix=".part",dir=directory)
     try:
         client=build_opener(ProxyHandler({}),MirrorRedirect()) if use_mirror or item["kind"]=="metadata" else opener()
-        with os.fdopen(fd,"wb") as out, client.open(Request(url, headers={"User-Agent":"OpenLinkplay-Lab/0.3.1","Accept-Encoding":"identity"}),timeout=30) as response:
+        with os.fdopen(fd,"wb") as out, client.open(Request(url, headers={"User-Agent":"OpenLinkplay-Lab/0.3.2","Accept-Encoding":"identity"}),timeout=30) as response:
             if response.status != 200: raise ValueError(f"Unexpected HTTP status {response.status}")
             content_type=response.headers.get("Content-Type","").lower()
             if "html" in content_type or "xml" in content_type or ("json" in content_type and item["kind"]!="metadata"):

@@ -28,7 +28,7 @@ WORKERS = max(1, min(8, int(os.environ.get("LAB_WORKERS", "4"))))
 POLL = max(20, int(os.environ.get("LAB_POLL_SECONDS", "300")))
 MAX_IMAGE = 128 * 1024**2
 MAX_MEMBER = 32 * 1024**2
-VERSION = 4
+VERSION = 5
 SCOPE = {"wifi_audio_image", "wifi_audio_image_v2", "wifi_audio_image_mcu", "wifi_audio_image_dsp"}
 WMRM_NAMES = re.compile(r"^(libwmrm\.so(?:\..*)?|wmrmplayer|multiplayer|a01controller|rootApp|libmvmsg\.so(?:\..*)?|liblpml_alsa\.so(?:\..*)?|liblpresample\.so(?:\..*)?)$")
 SYMBOLS = re.compile(r"wmrm_|WMRM|clock_(?:client|server)_loop|req_(?:play|ctrl)ts_adjust|DoSkew|GetRenderPTS|ExcessiveDriftCheck|EnPackage(?:PCM|MP3)|SwitchEncoder", re.I)
@@ -131,7 +131,7 @@ def imported_files():
     for p in sorted(root.iterdir()):
         if p.is_symlink() or not p.is_file() or p.name.startswith(".") or p.name.endswith(".part") or (p.name.endswith(".json") and not p.name.endswith(".meta.json")): continue
         if not re.fullmatch(r"[A-Za-z0-9_. +()-]{1,220}", p.name): continue
-        if not p.name.endswith(".meta.json") and p.suffix.lower() not in (".img",".bin",".zip",".rar",".uimage",".fw",".ota",".squashfs",".tar",".gz",".xz",".tgz",".cpio",".swu",".ubi",".ubifs",".elf",".so",".pdf",".png",".jpg",".jpeg") and not image_family(p.name): continue
+        if not p.name.endswith(".meta.json") and p.suffix.lower() not in (".img",".bin",".zip",".rar",".uimage",".fw",".ota",".squashfs",".tar",".gz",".xz",".tgz",".cpio",".swu",".ubi",".ubifs",".elf",".so",".dtb",".dtbo",".pdf",".png",".jpg",".jpeg") and not image_family(p.name): continue
         yield p
 
 def inventory(c):
@@ -581,6 +581,25 @@ class Handler(BaseHTTPRequestHandler):
                     result=rows(c,"SELECT sha,state,detail,package_scan FROM images WHERE package_scan NOT IN ('{}','') ORDER BY sha")
                     for item in result: item["package_scan"]=json.loads(item["package_scan"])
                     return self.send(json.dumps(result,ensure_ascii=True).encode(),filename="package-scans.json")
+
+                if u.path=="/export/deep-elf.csv":
+                    # Include prior selected legacy artifacts without implying full legacy coverage.
+                    out=io.StringIO()
+                    fields=["image_sha","path","size","sha256","text_sha256","arch","bits","endian","type","dynamic_status","needed","hints","coverage"]
+                    w=csv.DictWriter(out,fieldnames=fields);w.writeheader()
+                    seen=set()
+                    def write_elf(row):
+                        for k in ("needed","hints"):row[k]="; ".join(row.get(k,[]))
+                        w.writerow({k:("'"+v if isinstance(v,str) and v.startswith(("=","+","-","@","\t","\r")) else v) for k,v in row.items()})
+                    for image in c.execute("SELECT sha,package_scan FROM images WHERE package_scan NOT IN ('{}','') ORDER BY sha"):
+                        for entry in json.loads(image["package_scan"]).get("entries",[]):
+                            if "elf" not in entry:continue
+                            row=dict(entry["elf"],image_sha=image["sha"],path=entry["path"],size=entry["size"],coverage="deep")
+                            seen.add((image["sha"],entry["path"]));write_elf(row)
+                    for a in c.execute("SELECT image_sha,path,size,sha,text_sha,arch,needed FROM artifacts ORDER BY image_sha,path"):
+                        if (a["image_sha"],a["path"]) in seen:continue
+                        write_elf(dict(image_sha=a["image_sha"],path=a["path"],size=a["size"],sha256=a["sha"],text_sha256=a["text_sha"],arch=a["arch"],needed=json.loads(a["needed"] or "[]"),coverage="selected"))
+                    return self.send(out.getvalue().encode(),"text/csv; charset=utf-8",filename="deep-elf.csv")
 
                 if u.path=="/export/artifacts.json":
                     result=rows(c,"SELECT * FROM artifacts ORDER BY image_sha,path")

@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 from package_scan import MIB, MAX_ELF, MAX_ENTRIES, interesting, safe_name, MARKERS
+from deep_scan import elf_metadata, config_candidate, config_metadata, FDT_MAGIC, find_fdts
 
 def collect(fs,prefix,out,report):
     from ubireader.ubifs import walk
@@ -31,27 +32,39 @@ def collect(fs,prefix,out,report):
                 if len(report["members"])>=MAX_ENTRIES: raise ValueError("UBIFS member limit")
                 member=dict(path=path,size=size,format="file")
                 report["members"].append(member)
-                if 64<=size<=MAX_ELF and (interesting(path) or "/bin/" in path or "/sbin/" in path or ".so" in name):
-                    candidates.append((not interesting(path),path,inode,member))
+                if 4<=size<=MAX_ELF:
+                    priority=0 if interesting(path) or config_candidate(path) else 1 if "/bin/" in path or "/sbin/" in path or ".so" in name else 2
+                    candidates.append((priority,path,inode,member))
+                elif size>MAX_ELF:member["inspection"]="size limit"
     scanned=0
     for _,path,inode,member in sorted(candidates,key=lambda x:(x[0],x[1])):
-        if report["bytes"]+member["size"]>256*MIB or report["count"]>=64:
-            report["errors"].append("UBIFS candidate budget reached");break
+        if report["bytes"]+member["size"]>512*MIB:
+            member["inspection"]="byte budget reached"
+            report["skipped"]+=1
+            continue
         try:
             report["bytes"]+=member["size"]
             data=process_reg_file(fs,inode,path,inodes)
             if len(data)!=member["size"]: raise ValueError("UBIFS file size mismatch")
             if data.startswith(b"\x7fELF"):
                 member["format"]="elf"
+                member["elf"]=elf_metadata(data)
                 if interesting(path) or MARKERS.search(data):
-                    name="file-"+str(report["count"]);(out/name).write_bytes(data)
-                    member["file"]=name;report["count"]+=1
+                    if report["count"]<64:
+                        name="file-"+str(report["count"]);(out/name).write_bytes(data)
+                        member["file"]=name;report["count"]+=1
+                    else:report["detail_skipped"]+=1
+            elif config_candidate(path) and len(data)<=256*1024:
+                member["config"]=config_metadata(data)
+            elif data.startswith(FDT_MAGIC) or path.lower().endswith((".dtb",".dtbo")):
+                trees=find_fdts(data)
+                if trees:member["format"]="dtb";member["device_trees"]=trees
             scanned+=1
         except Exception as exc:
             if len(report["errors"])<100: report["errors"].append(f"{path}: {exc}"[:500])
 
 def main(path,out):
-    report=dict(members=[],errors=[],bytes=0,count=0)
+    report=dict(members=[],errors=[],bytes=0,count=0,skipped=0,detail_skipped=0)
     try:
         from ubireader.ubi import ubi
         from ubireader.ubifs import ubifs
@@ -77,6 +90,8 @@ def main(path,out):
         finally: reader.close()
     except (Exception,SystemExit) as exc:
         report["errors"].append(f"UBI/UBIFS reader: {exc}")
+    if report["skipped"]:report["errors"].append(f"UBIFS light inspection byte budget: {report['skipped']} members not read")
+    if report["detail_skipped"]:report["errors"].append(f"UBIFS detail artifact cap: {report['detail_skipped']} selected ELFs only lightly inspected")
     (out/"report.json").write_text(json.dumps(report))
     return bool(report["errors"])
 

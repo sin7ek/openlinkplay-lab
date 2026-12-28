@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.1
+# OpenLinkplay Lab v0.3.2
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,31 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.1 .
+docker build -t openlinkplay-lab:0.3.2 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.1` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.2` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.2 — Deep Firmware Analysis
+
+Voor nieuwere uitgepakte pakketten (onder andere LPF2/UBI) onderzoekt de
+worker ook reguliere bestanden buiten de bekende `bin` en `lib`-paden:
+ELF-magic, SHA-256, architectuur, bitbreedte, endianness, .text-hash en
+DT_NEEDED uit de ELF-programmaheaders. Vaste audio-/protocolmarkers zijn
+aanwijzingen in statische bytes, geen bewijs dat een functie actief is.
+Quasar-launchers, smplayer, libhrsc en andere gerichte componenten komen
+ook in de bestaande gedetailleerde ELF-vergelijking. De inspectie heeft
+limieten: 32 MiB per bestand, 512 MiB gelezen bytes per UBI-container,
+64 gedetailleerde artefacten en 10.000 items. Niet-gelezen bestanden
+worden gemarkeerd; legacy A31/SquashFS houdt de bestaande gerichte analyse.
+De webinterface toont de inventaris en DTB-hardwaremetadata, en
+`/export/deep-elf.csv` is geschikt voor exacte hashvergelijkingen (ook eerdere geselecteerde A31-artefacten, herkenbaar aan de kolom `coverage=selected`).
+Opstart-/configuratiebestanden worden alleen gehasht en op vaste
+vocabulaire onderzocht; geen raw inhoud, sleutels of configuratie-export.
+DTB-herkenning, root-model/compatible en relevante audio-/geheugennodes
+worden waar beschikbaar gerapporteerd; bekende kernelmagics zijn
+herkenningssignalen, geen volledige kernelanalyse. Analyzer-revisie 5
+start automatisch een heranalyse.
 
 ## Nieuw in 0.3.1 — LPF2-containers
 
@@ -93,14 +114,14 @@ read-only. Na de upgrade voert de worker eenmaal een nieuwe analyse uit
 
 ### Alle directe bestanden downloaden op Tower
 
-Na publicatie van 0.3.1 en een Portainer-repull:
+Na publicatie van 0.3.2 en een Portainer-repull:
 
 ```bash
 install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports
 docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges \
   --read-only --memory 256m --cpus 1 --pids-limit 64 \
   -v /mnt/blackpool/openlinkplay/imports:/imports \
-  ghcr.io/sin7ek/openlinkplay-lab:0.3.1 python /app/ota.py download all
+  ghcr.io/sin7ek/openlinkplay-lab:0.3.2 python /app/ota.py download all
 ```
 
 Dit probeert 81 vaste publieke bestanden: 19 Quasar-images, 39 JSON's,

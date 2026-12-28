@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+- Bounded lightweight metadata for ELF files regardless of path in UBIFS, ZIP, tar and CPIO: architecture, hashes, direct dependencies and fixed protocol/audio indicators.
+- Broaden detailed component selection to Quasar and audio executables; preserve WMRM evidence checks and legacy A31 analysis.
+- FDT hardware metadata and kernel magic hints, selected configuration hashes and fixed token indicators without exporting raw file content.
+- Searchable per-image inventory and Deep ELF CSV export; analyzer revision 5.
+
 ## 0.3.1
 - Recognize LPF2 containers and the observed A98/A118 v2 partition table, independent of file extension.
 - Validate partition bounds, overlap, names and apparent SHA-1; record SHA-256; recurse into verified UBI/ZIP payloads using existing limits.

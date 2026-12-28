@@ -13,6 +13,7 @@ import time
 import zipfile
 import json
 from pathlib import Path, PurePosixPath
+from deep_scan import FDT_MAGIC, FOCUS, elf_metadata, config_candidate, config_metadata, kernel_kind, find_fdts
 
 MIB=1024**2
 MAX_INPUT=768*MIB
@@ -35,6 +36,9 @@ def safe_name(name):
     return str(p)
 
 def format_of(head):
+    if head.startswith(FDT_MAGIC): return "dtb"
+    k=kernel_kind(head)
+    if k: return k
     if head.startswith(b"LPF2"): return "lpf2"
     if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"): return "zip"
     if head.startswith(b"\xfd7zXZ\x00"): return "xz"
@@ -91,7 +95,7 @@ def lpf2_header(header,size):
                 header_size=LPF2_HEADER,partitions=parts,gap_bytes=gaps,trailing_bytes=size-previous)
 
 def interesting(name):
-    return bool(CANDIDATE.search(PurePosixPath(name).name))
+    return bool(CANDIDATE.search(PurePosixPath(name).name) or FOCUS.fullmatch(PurePosixPath(name).name))
 
 class Scan:
     def __init__(self,tmp,artifact,squashfs):
@@ -105,7 +109,9 @@ class Scan:
         if self.visited>MAX_ENTRIES: raise ValueError("Package member count limit exceeded")
     def record(self,name,kind,size):
         self.visited+=1;self.check();self.formats.add(kind)
-        if len(self.entries)<MAX_ENTRIES: self.entries.append({"path":name,"format":kind,"size":size})
+        entry={"path":name,"format":kind,"size":size}
+        if len(self.entries)<MAX_ENTRIES: self.entries.append(entry)
+        return entry
     def issue(self,name,exc):
         if len(self.errors)<100: self.errors.append(f"{name}: {exc}"[:1000])
     def copy(self,source,out,head=b"",expected=None):
@@ -137,17 +143,20 @@ class Scan:
         head=source.read(min(1100,size))
         kind=format_of(head)
         if kind=="elf":
-            self.record(name,kind,size)
-            if size>MAX_ELF: self.omitted+=1;return
+            entry=self.record(name,kind,size)
+            if size>MAX_ELF: self.omitted+=1;entry["inspection"]="size limit";return
             data=head+source.read(size-len(head));self.expanded+=len(data);self.check()
             if len(data)!=size: raise ValueError("Truncated ELF")
-            self.add_elf(name,data);return
-        if kind in {"lpf2","zip","tar","xz","gzip","cpio","ubi","ubifs","squashfs","uimage","zstd"}:
+            self.inspect_elf(entry,data);self.add_elf(name,data);return
+        if kind in {"lpf2","zip","tar","xz","gzip","cpio","ubi","ubifs","squashfs","uimage","zstd","dtb","arm-zimage","arm64-image","android-boot"} or (kind=="opaque" and size<=32*MIB and self.hardware_candidate(name)):
             with tempfile.NamedTemporaryFile(dir=self.tmp) as f:
                 self.copy(source,f,head,size);f.flush()
                 self.file(Path(f.name),name,depth)
         else:
-            self.record(name,kind,size)
+            entry=self.record(name,kind,size)
+            if config_candidate(name) and size<=256*1024:
+                data=head+source.read(size-len(head));self.expanded+=len(data);self.check()
+                if len(data)==size:entry["config"]=config_metadata(data)
             if kind in {"rar","android-sparse","ext-filesystem","zstd"} or (kind=="opaque" and re.search(r"rootfs|system\.img|\.swu$|\.ubi(?:fs)?$|\.enc$",name,re.I)):
                 self.unknown+=1
                 self.issue(name,"container or partition not decoded")
@@ -157,7 +166,7 @@ class Scan:
         size=path.stat().st_size
         with path.open("rb") as f: head=f.read(1100)
         kind=format_of(head)
-        self.record(name,kind,size)
+        entry=self.record(name,kind,size)
         if size>MAX_INPUT: raise ValueError("Input exceeds 768 MiB")
         try:
             if kind=="lpf2":
@@ -189,6 +198,11 @@ class Scan:
                 self.cpio(path,name,depth)
             elif kind in {"ubi","ubifs"}:
                 self.ubi(path,name)
+            elif kind in {"dtb","arm-zimage","arm64-image","android-boot"}:
+                self.inspect_hardware(path,entry)
+            elif kind=="opaque" and self.hardware_candidate(name) and size<=32*MIB:
+                self.inspect_hardware(path,entry)
+                if not entry.get("device_trees") or not re.search(r"dtb|dtbo",PurePosixPath(name).name,re.I):self.unknown+=1
             elif kind in {"uimage","squashfs","opaque"} and size<=128*MIB:
                 r=self.squashfs(path,name)
                 if r:
@@ -200,12 +214,31 @@ class Scan:
                     if r["state"]!="analyzed": self.issue(name,r["detail"])
                 else: self.unknown+=1
             elif kind=="elf":
-                if size<=MAX_ELF: self.add_elf(name,path.read_bytes())
-                else: self.omitted+=1
+                if size<=MAX_ELF:
+                    data=path.read_bytes();self.inspect_elf(entry,data);self.add_elf(name,data)
+                else: self.omitted+=1;entry["inspection"]="size limit"
             elif kind!="pdf":
                 self.unknown+=1;self.issue(name,"format not decoded")
         except (OSError,ValueError,RuntimeError,EOFError,struct.error,tarfile.TarError,zipfile.BadZipFile,lzma.LZMAError,subprocess.TimeoutExpired) as exc:
             self.issue(name,exc)
+    def inspect_elf(self,entry,data):
+        try:entry["elf"]=elf_metadata(data)
+        except (ValueError,struct.error) as exc:self.issue(entry["path"],exc)
+
+    @staticmethod
+    def hardware_candidate(name):
+        return bool(re.fullmatch(r"(?:kernel(?:[._-].*)?|dtb(?:[._-].*)?|.*\.dtb|.*\.dtbo|zImage|Image|boot\.img)",PurePosixPath(name).name,re.I))
+
+    def inspect_hardware(self,path,entry):
+        # Only bounded named hardware blobs; never write, execute or mount them.
+        if path.stat().st_size>32*MIB:
+            entry["inspection"]="hardware size limit";self.unknown+=1;return
+        data=path.read_bytes()
+        trees=find_fdts(data)
+        if trees:entry["device_trees"]=trees;self.formats.add("dtb")
+        elif entry["format"]=="dtb":self.issue(entry["path"],"No valid FDT structure")
+        entry["sha256"]=hashlib.sha256(data).hexdigest()
+
     def lpf2(self,path,name,depth):
         # Validate all ranges BEFORE copying any partition. No mounting or execution.
         with path.open("rb") as source:
@@ -290,11 +323,14 @@ class Scan:
             if not report.is_file(): raise RuntimeError(f"UBI reader exit {p.returncode}; no report")
             r=json.loads(report.read_text())
             for error in r["errors"]: self.issue(name,error)
+            self.expanded+=r.get("bytes",0);self.check()
             for item in r["members"]:
                 self.check()
                 clean=safe_name(item["path"])
                 if not clean: continue
-                self.record(name+"!/"+clean,item["format"],item["size"])
+                entry=self.record(name+"!/"+clean,item["format"],item["size"])
+                for key in ("elf","config","device_trees","inspection","sha256"):
+                    if key in item:entry[key]=item[key]
                 if item.get("file") and re.fullmatch(r"file-\d+",item["file"]):
                     f=directory/item["file"]
                     if f.is_file() and not f.is_symlink() and f.stat().st_size<=MAX_ELF:
@@ -303,4 +339,7 @@ class Scan:
     def report(self):
         return dict(formats=sorted(self.formats),entries=self.entries,errors=self.errors,
                     omitted=self.omitted,expanded_bytes=self.expanded,unknown=self.unknown,visited=self.visited,
-                    lpf2_containers=self.lpf2_containers)
+                    lpf2_containers=self.lpf2_containers,
+                    deep_elf_count=sum("elf" in e for e in self.entries),
+                    device_tree_count=sum(len(e.get("device_trees",[])) for e in self.entries))
+

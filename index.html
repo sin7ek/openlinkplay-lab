@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.1</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.2</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -61,7 +61,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <nav><button class="active" data-tab="overview">Overzicht</button><button data-tab="firmware">Firmware</button><button data-tab="wmrm">WMRM-codegroepen</button><button data-tab="compare">Vergelijken</button><button data-tab="components">Componenten</button><button data-tab="ota">OTA &amp; imports</button></nav>
 <section id="overview">
 <div class="bars"><div class="panel"><div class="mini"><h2>Firmwarefamilies</h2><div class="small">Aantal bronverwijzingen</div></div><div id="families"></div></div>
-<div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a><a class="button" href="/export/package-scans.json">Pakketanalyse JSON</a></div></div></div>
+<div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a><a class="button" href="/export/package-scans.json">Pakketanalyse JSON</a><a class="button" href="/export/deep-elf.csv">Deep ELF CSV</a></div></div></div>
 </section>
 <section id="firmware" class="panel hidden">
 <div class="toolbar"><input id="query" placeholder="Zoek firmwarefamilie, project, datum of SHA-256"><select id="state"><option value="">Alle statussen</option><option>analyzed</option><option>queued</option><option>partial</option><option>unsupported</option><option>error</option></select><select id="version"><option value="">Alle WMRM-versies</option></select><button id="refresh">Vernieuwen</button></div>
@@ -134,6 +134,13 @@ async function detail(digest){const body=openDetail('Firmware / '+short(digest))
  const w=node('div',null,'tablewrap');section.append(w);table(w,['Partitie','Offset','Bytes','Formaat','SHA-1'],m.partitions,x=>[x.name,'0x'+x.offset.toString(16),num(x.size),x.format||'—',x.checksum==='verified'?'Gecontroleerd':x.checksum==='mismatch'?'Komt niet overeen':'Niet gecontroleerd']);
  const checks=node('details');checks.append(node('summary','Partitie-hashes en offsets'),node('pre',JSON.stringify(m.partitions,null,2)));section.append(checks);body.append(section);
  }
+ const deep=p.entries.filter(x=>x.elf),hw=p.entries.filter(x=>x.device_trees?.length||['arm-zimage','arm64-image','android-boot'].includes(x.format)),cfg=p.entries.filter(x=>x.config);
+ if(deep.length){
+ const d=node('details');d.append(node('summary','Diepe ELF-inventaris ('+num(deep.length)+')'));const input=node('input');input.placeholder='Zoek pad, architectuur, protocol of library';const count=node('p',null,'small');const w=node('div',null,'tablewrap');d.append(input,count,w);body.append(d);
+ const render=()=>{const q=input.value.toLowerCase(),items=deep.filter(x=>[x.path,x.elf.arch,x.elf.sha256,x.elf.text_sha256,...x.elf.needed,...x.elf.hints].join(' ').toLowerCase().includes(q));count.textContent=num(items.length)+' resultaten · eerste 250 getoond · volledige Deep ELF CSV-export';table(w,['Bestand','Arch','Bytes','SHA-256','Text SHA','DT_NEEDED','Aanwijzingen'],items.slice(0,250),x=>[x.path,x.elf.arch+' / '+x.elf.bits,num(x.size),short(x.elf.sha256),short(x.elf.text_sha256),x.elf.needed.join(', '),x.elf.hints.join(', ')]);};input.oninput=render;render();
+ }
+ if(hw.length){const d=node('details');d.append(node('summary','Kernel- en DTB-metadata ('+hw.length+')'));for(const x of hw){d.append(node('h3',x.path),node('pre',JSON.stringify({format:x.format,device_trees:x.device_trees,sha256:x.sha256},null,2)))}body.append(d)}
+ if(cfg.length){const d=node('details');d.append(node('summary','Opstart- en configuratie-aanwijzingen ('+cfg.length+')'));const w=node('div',null,'tablewrap');d.append(w);table(w,['Bestand','SHA-256','Aanwijzingen'],cfg,x=>[x.path,short(x.config.sha256),x.config.hints.join(', ')]);body.append(d)}
  if(p.errors?.length)body.append(node('pre',p.errors.join('\n')));
  const members=node('details');members.append(node('summary','Bestandsinventaris ('+p.entries.length+')'));const wrap=node('div',null,'tablewrap');members.append(wrap);body.append(members);
  const useful=p.entries.filter(x=>x.format!=='file'&&x.format!=='opaque');table(wrap,['Pad','Formaat','Bytes'],useful.slice(0,250),x=>[x.path,x.format,num(x.size)]);
@@ -182,7 +189,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.1 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.2 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
