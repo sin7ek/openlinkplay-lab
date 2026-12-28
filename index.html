@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenLinkplay Lab</title>
+<style>
+:root{color-scheme:dark;--bg:#10151b;--panel:#171e26;--line:#2a3540;--muted:#91a1b3;--text:#e6edf3;--accent:#77e3ba;--warn:#ffd18b;--mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Manrope,system-ui,sans-serif}
+header{height:68px;display:flex;align-items:center;justify-content:space-between;padding:0 32px;border-bottom:1px solid var(--line);gap:10px}
+.brand{font-size:20px;font-weight:780;letter-spacing:-.7px}.brand span{color:var(--accent)}
+.small{color:var(--muted);font-size:12px}.mono{font-family:var(--mono)}main{max-width:1450px;margin:auto;padding:30px 32px 60px}
+h1{font-size:27px;margin:0 0 5px}h2{font-size:16px;margin:0 0 14px}h3{font-size:15px;margin:18px 0 8px}
+.top{display:flex;align-items:flex-end;justify-content:space-between;gap:15px;margin-bottom:20px}
+.status{border:1px solid var(--line);padding:7px 12px;border-radius:20px;white-space:nowrap;color:var(--accent);font-family:var(--mono);font-size:12px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:18px}
+.card .val{font:600 30px/1.5 var(--mono);color:var(--text);letter-spacing:-1.5px}
+.card label{color:var(--muted);font-size:12px}
+.progress{height:9px;background:#28333f;border-radius:6px;overflow:hidden;margin:12px 0}
+.progress>div{height:100%;background:var(--accent);transition:width .25s}
+nav{display:flex;gap:6px;margin:25px 0 15px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+button,.button,select,input{font:inherit;border:1px solid var(--line);border-radius:7px;background:#1a222c;color:var(--text);padding:9px 13px}
+button,.button,select{cursor:pointer}button:hover,.button:hover{border-color:var(--accent)}button:disabled{opacity:.35;cursor:not-allowed}
+nav button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);padding:10px 15px}
+nav button.active{border-bottom-color:var(--accent);color:var(--accent)}
+a{color:var(--accent);text-decoration:none}.button{display:inline-block}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+input{min-width:220px;flex:1}select{max-width:200px}.wide{max-width:100%;width:100%}.select-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}.select-grid label{display:block;color:var(--muted);font-size:12px}.select-grid select{margin-top:5px}.muted{color:var(--muted)}.good{color:var(--accent)}.warn-text{color:var(--warn)}.sources-list a{overflow-wrap:anywhere}@media(max-width:700px){.select-grid{grid-template-columns:1fr}}
+.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;min-width:630px}
+th{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);font-weight:600;white-space:nowrap;padding:11px 9px;border-bottom:1px solid var(--line)}
+td{padding:10px 9px;border-bottom:1px solid #29333d;vertical-align:top;overflow-wrap:anywhere}
+tr:last-child td{border-bottom:0}tr.click:hover{background:#202b35;cursor:pointer}
+.tag{display:inline-block;padding:2px 6px;border-radius:4px;background:#243a36;color:var(--accent);font:11px var(--mono)}
+.tag.warn{background:#40372d;color:var(--warn)}
+.tag.dim{background:#29333d;color:#b1bfcd}
+.mini{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.bars{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px}
+.bar{height:6px;border-radius:5px;background:#32404e;overflow:hidden;margin-top:8px}.bar div{height:100%;background:var(--accent)}
+.fam{padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}.fam:hover{color:var(--accent)}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;width:min(1000px,94vw);max-height:88vh;overflow:auto;padding:24px}
+dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-radius:7px;overflow:auto;font:12px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+#notice{color:var(--warn);margin-top:12px;white-space:pre-wrap}.hidden{display:none!important}.pagination{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:14px}
+@media(max-width:850px){.cards{grid-template-columns:repeat(2,1fr)}.bars{grid-template-columns:1fr}header{padding:0 16px}main{padding:20px 16px}.top{align-items:flex-start;flex-direction:column}.panel{padding:14px}}
+</style>
+</head>
+<body>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.2.0</div></header>
+<main>
+<div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
+<div class="cards">
+<div class="card"><label>Unieke archiefbestanden</label><div class="val" id="objects">—</div></div>
+<div class="card"><label>Unieke firmware-images</label><div class="val" id="images">—</div><div id="refs" class="small"></div></div>
+<div class="card"><label>Unieke libwmrm-binaries</label><div class="val" id="libraries">—</div></div>
+<div class="card"><label>WMRM .text-groepen</label><div class="val" id="groups">—</div></div>
+</div>
+<section class="panel">
+<div class="mini"><h2 style="margin:0">Analysevoortgang</h2><span class="mono small" id="progressLabel">—</span></div>
+<div class="progress"><div id="progressFill" style="width:0%"></div></div>
+<div id="counts" class="small"></div><div id="notice"></div>
+</section>
+<nav><button class="active" data-tab="overview">Overzicht</button><button data-tab="firmware">Firmware</button><button data-tab="wmrm">WMRM-codegroepen</button><button data-tab="compare">Vergelijken</button><button data-tab="components">Componenten</button><button data-tab="ota">OTA &amp; imports</button></nav>
+<section id="overview">
+<div class="bars"><div class="panel"><div class="mini"><h2>Firmwarefamilies</h2><div class="small">Aantal bronverwijzingen</div></div><div id="families"></div></div>
+<div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a></div></div></div>
+</section>
+<section id="firmware" class="panel hidden">
+<div class="toolbar"><input id="query" placeholder="Zoek firmwarefamilie, project, datum of SHA-256"><select id="state"><option value="">Alle statussen</option><option>analyzed</option><option>queued</option><option>partial</option><option>unsupported</option><option>error</option></select><select id="version"><option value="">Alle WMRM-versies</option></select><button id="refresh">Vernieuwen</button></div>
+<div id="firmwareTable" class="tablewrap"></div><div class="pagination"><button id="prev">Vorige</button><span id="pageInfo" class="small"></span><button id="next">Volgende</button></div>
+</section>
+<section id="wmrm" class="panel hidden"><h2>WMRM .text-vingerafdrukken</h2><div class="small">Identieke machinecode is niet hetzelfde als identieke firmware. Vergelijk ook .rodata, afhankelijkheden en andere secties.</div><div id="groupTable" class="tablewrap"></div></section>
+<section id="compare" class="panel hidden">
+<h2>ELF-vergelijking</h2><p class="small">Vergelijk dezelfde component uit twee firmware-images. Functiehashes zijn exacte bytes; een gewijzigd adres of relocatie kan de hash veranderen. Gelijke grootte alleen bewijst niets.</p>
+<div class="toolbar"><label for="cmpComponent">Component</label><select id="cmpComponent" class="wide"></select><button id="cmpReload">Vernieuwen</button></div>
+<div class="select-grid"><label>Firmware A<select id="cmpLeft" class="wide"></select></label><label>Firmware B<select id="cmpRight" class="wide"></select></label></div>
+<div class="toolbar"><button id="cmpRun">Vergelijk</button><button id="cmpExport" disabled>Exporteer JSON</button><label><input id="cmpChanged" type="checkbox" checked style="min-width:0"> Alleen verschillen / niet gehasht</label></div>
+<div id="cmpSummary"></div><div id="cmpSections" class="tablewrap"></div><h3>Functies en symbolen</h3><div id="cmpSymbols" class="tablewrap"></div>
+</section>
+<section id="components" class="panel hidden"><h2>Componenten en afhankelijkheden</h2><div class="toolbar"><input id="componentFilter" placeholder="Zoek component, familie of DT_NEEDED"><button id="componentRefresh">Vernieuwen</button></div><p id="componentCount" class="small"></p><div id="componentTable" class="tablewrap"></div></section>
+<section id="ota" class="panel hidden">
+<h2>OTA-bronnen en nieuwe firmware</h2><p class="small">Openbare bronverwijzingen; actuele beschikbaarheid moet nog worden getest. Download alleen expliciet gepubliceerde bestanden. Geen firmware-installatie, geen automatische scans van cloud-API's.</p>
+<div class="tablewrap sources-list" id="otaTable"></div>
+<h3>Download op Tower</h3><p class="small">Selecteer een directe download; kopieer het commando naar de Unraid-terminal. De aparte, eenmalige container heeft alleen toegang tot de importmap. Het analyseproces blijft offline.</p>
+<div class="toolbar"><select id="otaSelect" class="wide"></select><button id="otaCopy">Kopieer downloadcommando</button><button id="otaProbeCopy">Kopieer testcommando</button><button id="otaAllCopy">Kopieer alle directe downloads</button></div>
+<pre id="otaCommand">Selecteer een bron.</pre><div id="otaMessage" class="small" role="status"></div>
+<h3>Eigen firmware importeren</h3><p>Kopieer een firmwarebestand naar <code>/mnt/blackpool/openlinkplay/imports/</code>. De volgende indexronde ziet het automatisch. ZIP/RAR-pakketten worden geregistreerd maar niet uitgepakt; zet een uitgepakt image apart in de map. Onbekende formaten worden als unsupported gemarkeerd.</p>
+<div class="toolbar"><button id="importRefresh">Vernieuw imports</button></div><div class="tablewrap" id="importTable"></div>
+</section>
+</main>
+<dialog id="detail"><div class="mini"><h2 id="detailTitle"></h2><button id="close">Sluiten</button></div><div id="detailBody"></div></dialog>
+<script>
+const $=id=>document.getElementById(id), num=n=>(n??0).toLocaleString('nl-NL'), short=s=>s?s.slice(0,12):'—';
+function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined&&text!==null)e.textContent=text;if(cls)e.className=cls;return e}
+function set(id,text){$(id).textContent=text}
+function clear(id){$(id).replaceChildren()}
+async function api(url){const r=await fetch(url,{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||r.status);return d}
+function table(container,headers,items,render,click){
+ const t=node('table'),h=node('thead'),hr=node('tr'),b=node('tbody');
+ headers.forEach(x=>hr.append(node('th',x)));h.append(hr);t.append(h,b);
+ for(const x of items){const tr=node('tr');if(click){tr.className='click';tr.tabIndex=0;tr.addEventListener('click',()=>click(x));tr.addEventListener('keydown',e=>{if(e.key==='Enter')click(x)})}render(x).forEach(v=>{const td=node('td');td.append(v instanceof Node?v:node('span',v??'—'));tr.append(td)});b.append(tr)}
+ container.replaceChildren(t);if(!items.length)container.append(node('p','Nog geen resultaten.','small'))
+}
+const tag=x=>node('span',x||'—','tag '+(['partial','unsupported','error'].includes(x)?'warn':x==='queued'?'dim':''));
+let active='overview',offset=0,total=0,reqId=0,totalRef=0;
+function tab(name){active=name;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));['overview','firmware','wmrm','compare','components','ota'].forEach(id=>$(id).classList.toggle('hidden',id!==name));if(name==='firmware')loadImages();if(name==='wmrm')loadGroups();if(name==='compare')loadComponents(true);if(name==='components')loadComponents();if(name==='ota')loadOta()}
+document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>tab(b.dataset.tab)));
+async function stats(){
+ try{
+  const d=await api('/api/stats'),counts=d.images||{},s=d.sources||{},n=Object.values(counts).reduce((a,b)=>a+b,0),finished=n-(counts.queued||0)-(counts.running||0);
+  set('objects',num(d.unique_objects));set('images',num(n));set('refs',num(d.image_references)+' bronverwijzingen');set('libraries',num(d.wmrm_binaries));set('groups',num(d.wmrm_code_groups));set('phase',(d.meta.phase||'start').toUpperCase());set('progressLabel',num(finished)+' / '+num(n)+' afgehandeld');$('progressFill').style.width=(n?finished/n*100:0)+'%';
+  set('counts',Object.entries(counts).map(([k,v])=>k+': '+num(v)).join('  ·  '));set('notice',d.meta.last_error||'');
+  clear('families');const max=d.families[0]?.references_count||1;
+  for(const f of d.families){const row=node('div',null,'fam'),title=node('div',null,'mini');title.append(node('span',f.family,'mono'),node('span',num(f.references_count),'mono small'));const bar=node('div',null,'bar'),fill=node('div');fill.style.width=f.references_count/max*100+'%';bar.append(fill);row.append(title,bar);row.addEventListener('click',()=>{$('query').value=f.family;offset=0;tab('firmware')});$('families').append(row)}
+  clear('versions');const sel=$('version'),cur=sel.value;sel.replaceChildren(new Option('Alle WMRM-versies',''));for(const v of d.versions){const r=node('div',null,'mini fam');r.append(node('span','WMRM '+v.version,'mono'),node('span',v.binaries+' binaries · '+v.code_groups+' codegroepen','small'));r.onclick=()=>{sel.value=v.version;$('query').value='';offset=0;tab('firmware')};$('versions').append(r);sel.append(new Option(v.version,v.version))}sel.value=cur;
+  if(!d.versions.length)$('versions').append(node('p','Nog geen versie-informatie.','small'));
+  clear('archiveStatus');for(const [k,v] of Object.entries(s)){$('archiveStatus').append(node('div',k+': '+num(v),'mono small'))}
+  $('archiveStatus').append(node('div','Laatste inventaris: '+(d.meta.last_inventory||'—'),'small'));
+ }catch(e){set('notice',e.message);set('phase','WACHT OP INDEX')}
+}
+async function loadImages(){
+ const id=++reqId;
+ try{const p=new URLSearchParams({q:$('query').value,state:$('state').value,version:$('version').value,offset,limit:50}),d=await api('/api/images?'+p);if(id!==reqId)return;total=d.total;table($('firmwareTable'),['Familie / project','Release','WMRM','Status','SHA-256','Refs'],d.items,x=>[node('div',(x.families||'—')+(x.products?' · '+x.products:'')),x.release,x.wmrm,tag(x.state),node('span',short(x.sha),'mono'),x.refs],x=>detail(x.sha));set('pageInfo',total?(offset+1)+'–'+Math.min(offset+50,total)+' van '+total:'0');$('prev').disabled=offset===0;$('next').disabled=offset+50>=total}
+ catch(e){set('firmwareTable',e.message)}
+}
+async function loadGroups(){try{const d=await api('/api/groups');table($('groupTable'),['.text SHA-256','Versies','Builds','Binaries','Images','Norm. rodata'],d,x=>[node('span',short(x.text_sha),'mono'),x.versions,x.builds,x.binaries,x.images,x.normalized_rodata_variants],x=>groupDetail(x))}catch(e){set('groupTable',e.message)}}
+function openDetail(title){set('detailTitle',title);clear('detailBody');if(!$('detail').open)$('detail').showModal();return $('detailBody')}
+function paragraph(parent,label,value){const p=node('div');p.append(node('span',label+'  ','small'),node('span',value??'—','mono'));parent.append(p)}
+async function detail(digest){const body=openDetail('Firmware / '+short(digest));try{const d=await api('/api/image/'+digest);paragraph(body,'SHA-256',d.sha);paragraph(body,'Status',d.state);paragraph(body,'SquashFS-offset',d.rootfs_offset!=null?d.rootfs_offset+' / 0x'+d.rootfs_offset.toString(16):'—');paragraph(body,'Rootfs SHA-256',d.rootfs_sha);body.append(node('p',d.detail||''));
+ body.append(node('h3','Geregistreerde bronnen'));for(const s of d.sources)body.append(node('pre',s.key+'\n'+(s.products||'Onbekend project')));
+ body.append(node('h3','uImage-headers'),node('pre',JSON.stringify(d.headers,null,2)),node('h3','WMRM en bijbehorende componenten'));
+ for(const a of d.artifacts){const item=node('details');item.append(node('summary',a.path+' · '+(a.version?'v'+a.version:'—')+' · '+(a.arch||'—')));const box=node('div');for(const k of ['sha','size','build','text_sha','rodata_sha','normalized_rodata_sha'])paragraph(box,k,a[k]);box.append(node('h3','ELF metadata'),node('pre',JSON.stringify({sections:a.sections,symbols:a.symbols,functions:a.functions,needed:a.needed},null,2)));item.append(box);body.append(item)}
+ if(!d.artifacts.length)body.append(node('p','Geen geselecteerde componenten gevonden.','small'))
+ }catch(e){body.append(node('p',e.message))}}
+async function groupDetail(x){const body=openDetail('Codegroep / '+short(x.text_sha));paragraph(body,'.text SHA-256',x.text_sha);try{const d=await api('/api/group?sha='+x.text_sha),box=node('div',null,'tablewrap');body.append(box);table(box,['Image','Binary SHA','Versie','Build','.rodata','Genormaliseerd'],d,r=>[node('span',short(r.image_sha),'mono'),node('span',short(r.sha),'mono'),r.version,r.build,node('span',short(r.rodata_sha),'mono'),node('span',short(r.normalized_rodata_sha),'mono')],r=>detail(r.image_sha))}catch(e){body.append(node('p',e.message))}}
+let componentRows=[],lastComparison=null;
+function baseName(s){return s.split('/').at(-1)}
+function populateCmp(){
+ const sel=$('cmpComponent'),current=sel.value,components=[...new Set(componentRows.map(x=>baseName(x.path)))].sort();
+ sel.replaceChildren(...components.map(x=>new Option(x,x)));if(components.includes(current))sel.value=current;else if(components.includes('libwmrm.so'))sel.value='libwmrm.so';
+ populateCmpImages();
+}
+function populateCmpImages(){
+ const name=$('cmpComponent').value, eligible=componentRows.filter(x=>baseName(x.path)===name);
+ for(const id of ['cmpLeft','cmpRight']){
+  const old=$(id).value;$(id).replaceChildren(...eligible.map(x=>new Option((x.families||'import')+' · '+(x.version||'—')+' · '+(x.build||'—')+' · '+short(x.image_sha),x.image_sha)));
+  if(eligible.some(x=>x.image_sha===old))$(id).value=old;
+ }
+ if(eligible.length>1&&$('cmpLeft').value===$('cmpRight').value)$('cmpRight').value=eligible[1].image_sha;
+}
+async function loadComponents(compare=false){
+ try{componentRows=await api('/api/components'); if(compare)populateCmp();else renderComponents()}catch(e){set(compare?'cmpSummary':'componentTable',e.message)}
+}
+function renderComponents(){
+ const q=$('componentFilter').value.toLowerCase(),items=componentRows.filter(x=>[x.path,x.families,x.needed,x.version,x.build].join(' ').toLowerCase().includes(q));
+ set('componentCount',num(items.length)+' component-verwijzingen · maximaal eerste 250 getoond');
+ table($('componentTable'),['Component','Familie','Arch','WMRM','Text SHA','Directe afhankelijkheden'],items.slice(0,250),x=>[x.path,x.families,x.arch,x.version,short(x.text_sha),(JSON.parse(x.needed||'[]')||[]).join(', ')],x=>detail(x.image_sha));
+}
+function renderComparison(){
+ const d=lastComparison;if(!d)return;
+ const counts={};d.symbols.forEach(x=>counts[x.state]=(counts[x.state]||0)+1);
+ set('cmpSummary',(d.left.text_sha&&d.left.text_sha===d.right.text_sha?'Identieke .text':'Verschillende of ontbrekende .text')+' · '+Object.entries(counts).map(([k,v])=>k+': '+v).join(' · ')+' · DT_NEEDED A: '+d.left.needed.join(', ')+' | B: '+d.right.needed.join(', '));
+ table($('cmpSections'),['Sectie','A bytes / SHA','B bytes / SHA','Vergelijking'],d.sections,x=>[x.name,x.left?x.left.size+' / '+short(x.left.sha256):'—',x.right?x.right.size+' / '+short(x.right.sha256):'—',tag(x.identical?'identical':'different')]);
+ const items=d.symbols.filter(x=>!$('cmpChanged').checked||x.state!=='identical_bytes');
+ table($('cmpSymbols'),['Symbool','Status','A grootte / SHA','B grootte / SHA'],items,x=>[x.name,tag(x.state),x.left?x.left.size+' / '+short(x.left_sha):'—',x.right?x.right.size+' / '+short(x.right_sha):'—']);
+}
+$('cmpRun').onclick=async()=>{lastComparison=null;$('cmpExport').disabled=true;clear('cmpSections');clear('cmpSymbols');set('cmpSummary','Vergelijken…');try{const p=new URLSearchParams({left:$('cmpLeft').value,right:$('cmpRight').value,component:$('cmpComponent').value});lastComparison=await api('/api/compare?'+p);renderComparison();$('cmpExport').disabled=false}catch(e){set('cmpSummary',e.message)}};
+$('cmpComponent').onchange=populateCmpImages;$('cmpReload').onclick=()=>loadComponents(true);$('cmpChanged').onchange=renderComparison;
+$('cmpExport').onclick=()=>{if(!lastComparison)return;const u=URL.createObjectURL(new Blob([JSON.stringify(lastComparison,null,2)],{type:'application/json'})),a=node('a');a.href=u;a.download='elf-comparison.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
+$('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>loadComponents();
+let otaRows=[];
+function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
+function otaCommand(action,id){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:latest python /app/ota.py '+action+' '+id}
+function showOtaCommand(action,id){const cmd=otaCommand(action,id);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
+async function copyOta(action,id){const command=showOtaCommand(action,id);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
+async function loadOta(){
+ try{otaRows=await api('/api/ota-sources');table($('otaTable'),['Bron','Type','Bewijs / status','Links'],otaRows,x=>[x.name,x.kind,x.evidence,(()=>{const d=node('div');d.append(externalLink(x.source,'Bron'),node('span',' · '),externalLink(x.url,'Endpoint / bestand'));return d})()]);$('otaSelect').replaceChildren(...otaRows.filter(x=>['mcu','package'].includes(x.kind)).map(x=>new Option(x.name,x.id)));showOtaCommand('download',$('otaSelect').value);await loadImports()}catch(e){set('otaTable',e.message)}
+}
+async function loadImports(){try{const items=await api('/api/imports');table($('importTable'),['Bestand','Bytes','SHA-256','Analyse'],items,x=>[x.key,num(x.size),short(x.sha),tag(x.analysis)],x=>detail(x.sha))}catch(e){set('importTable',e.message)}}
+$('otaSelect').onchange=()=>showOtaCommand('download',$('otaSelect').value);
+$('otaCopy').onclick=()=>copyOta('download',$('otaSelect').value);
+$('otaProbeCopy').onclick=()=>copyOta('probe','all');
+$('otaAllCopy').onclick=()=>copyOta('download','all');
+$('importRefresh').onclick=loadImports;
+$('close').onclick=()=>$('detail').close();$('prev').onclick=()=>{offset=Math.max(0,offset-50);loadImages()};$('next').onclick=()=>{offset+=50;loadImages()};$('refresh').onclick=loadImages;
+let timer;for(const id of ['query','state','version'])$(id).addEventListener(id==='query'?'input':'change',()=>{clearTimeout(timer);timer=setTimeout(()=>{offset=0;loadImages()},220)});
+stats();setInterval(()=>{stats();if(active==='firmware')loadImages();if(active==='wmrm')loadGroups()},10000);
+</script>
+</body></html>

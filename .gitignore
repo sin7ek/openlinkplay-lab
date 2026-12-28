@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.sqlite*
+data/
+imports/
+mirror/
+objects/
+firmware/
+extracted/
+exports/
+*.pcap
+*.zip
+*.tar.gz
