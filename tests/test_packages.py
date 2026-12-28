@@ -7,6 +7,7 @@ import lzma
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -16,13 +17,24 @@ from pathlib import Path
 from unittest.mock import patch
 import lab
 import ota
-from package_scan import format_of, safe_name
+from package_scan import format_of, safe_name, lpf2_header, LPF2_HEADER, LPF2_RECORD
 
 def cpio_entry(name,data,mode=stat.S_IFREG|0o644):
     name=name.encode()+b"\0"
     fields=[1,mode,0,0,1,0,len(data),0,0,0,0,len(name),0]
     header=b"070701"+b"".join(f"{n:08x}".encode() for n in fields)+name
     return header+b"\0"*((-len(header))%4)+data+b"\0"*((-len(data))%4)
+
+def lpf2(platform,parts):
+    header=bytearray(LPF2_HEADER)
+    struct.pack_into("<4s8sBBH",header,0,b"LPF2",platform.encode(),2,len(parts),0)
+    offset=LPF2_HEADER
+    for i,(name,payload) in enumerate(parts):
+        start=16+i*LPF2_RECORD
+        struct.pack_into("<16s72sII",header,start,name.encode(),
+                         hashlib.sha1(payload).hexdigest().encode(),offset,len(payload))
+        offset+=len(payload)
+    return bytes(header)+b"".join(payload for _,payload in parts)
 
 class Packages(unittest.TestCase):
     def setUp(self):
@@ -63,6 +75,89 @@ class Packages(unittest.TestCase):
         self.assertEqual(r["state"],"analyzed",r)
         self.assertEqual(len(r["artifacts"]),2)
         self.assertEqual(r["package_scan"]["omitted"],2)
+    def test_lpf2_observed_jbl_header(self):
+        # Actual header prefix supplied in the research log; no vendor payload.
+        raw=bytes.fromhex(
+            "4c 50 46 32 41 31 31 38 00 00 00 00 02 01 00 00 "
+            "6d 74 6b 75 70 7a 69 70 00 00 00 00 00 00 00 00 "
+            "34 32 34 66 32 35 62 63 33 61 66 64 66 61 34 61 "
+            "62 66 31 65 35 65 30 31 31 36 33 39 33 30 33 38 "
+            "63 66 31 61 61 66 37 31 "
+            + "00 "*32 + "10 03 00 00 0c 06 90 03")
+        self.assertEqual(len(raw),112)
+        meta=lpf2_header(raw.ljust(LPF2_HEADER,b"\0"),59771164)
+        self.assertEqual(meta["platform"],"A118")
+        self.assertEqual(meta["partition_count"],1)
+        self.assertEqual(meta["partitions"][0]["offset"],784)
+        self.assertEqual(meta["partitions"][0]["size"],59770380)
+        self.assertEqual(meta["partitions"][0]["expected_sha1"],"424f25bc3afdfa4abf1e5e0116393038cf1aaf71")
+        self.assertEqual(meta["trailing_bytes"],0)
+
+    def test_lpf2_mtkupzip_and_nested_wrapper(self):
+        elf=Path("/bin/true").read_bytes()
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,"w",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("libwmrm.so",elf)
+        payload=stream.getvalue()
+        blob=lpf2("A118",[("mtkupzip",payload)])
+        r=self.analyze("jbl.zip",blob)
+        self.assertEqual(r["state"],"analyzed",r)
+        self.assertEqual(r["artifacts"][0]["sha"],lab.sha(elf))
+        self.assertEqual(r["package_scan"]["formats"],["elf","lpf2","zip"])
+        meta=r["package_scan"]["lpf2_containers"][0]
+        self.assertEqual(meta["platform"],"A118")
+        self.assertEqual(meta["partitions"][0]["checksum"],"verified")
+        self.assertEqual(meta["partitions"][0]["sha256"],lab.sha(payload))
+        self.assertEqual(meta["partitions"][0]["format"],"zip")
+        self.assertIn("!/mtkupzip!/libwmrm.so",r["artifacts"][0]["path"])
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,"w") as z:z.writestr("inner.lpf",blob)
+        r=self.analyze("outer.zip",stream.getvalue())
+        self.assertEqual(r["state"],"analyzed",r)
+        self.assertIn("!/inner.lpf",r["package_scan"]["lpf2_containers"][0]["path"])
+
+    def test_lpf2_three_partitions_and_checksum_failure(self):
+        elf=Path("/bin/true").read_bytes()
+        blob=lpf2("A98",[("rootfs",elf),("kernel",b"opaque kernel"),("recovery",b"opaque recovery")])
+        r=self.analyze("elari.zip",blob+b"trailer")
+        self.assertEqual(r["state"],"partial",r)
+        meta=r["package_scan"]["lpf2_containers"][0]
+        self.assertEqual(meta["trailing_bytes"],7)
+        self.assertEqual([x["name"] for x in meta["partitions"]],["rootfs","kernel","recovery"])
+        self.assertTrue(all(x["checksum"]=="verified" for x in meta["partitions"]))
+        self.assertEqual(meta["partitions"][1]["offset"],LPF2_HEADER+len(elf))
+        # Invalid checksum prevents recursion on that partition only.
+        bad=bytearray(blob);bad[LPF2_HEADER+len(elf)]^=1
+        r=self.analyze("tampered.zip",bad)
+        self.assertEqual([p["checksum"] for p in r["package_scan"]["lpf2_containers"][0]["partitions"]],["verified","mismatch","verified"])
+        self.assertTrue(any("SHA-1 mismatch" in e for e in r["package_scan"]["errors"]))
+        bad=bytearray(lpf2("A118",[("libwmrm.so",elf)]));bad[-1]^=1
+        r=self.analyze("bad-checksum.zip",bad)
+        self.assertEqual(r["state"],"unsupported",r)
+        self.assertEqual(r["artifacts"],[])
+
+    def test_lpf2_invalid_layout(self):
+        good=lpf2("A98",[("rootfs",b"abc"),("kernel",b"def")])
+        invalid=[good[:100],good[:-1]]
+        for field,value in [(12,5),(13,9),(13,0),(14,1)]:
+            data=bytearray(good);data[field]=value;invalid.append(data)
+        for offset,value in [(104,0),(108,0),(16+LPF2_RECORD+88,LPF2_HEADER)]:
+            data=bytearray(good);struct.pack_into("<I",data,offset,value);invalid.append(data)
+        data=bytearray(good);data[16:19]=b"../";invalid.append(data)
+        data=bytearray(good);data[16+LPF2_RECORD:16+LPF2_RECORD+16]=data[16:32];invalid.append(data)
+        data=bytearray(good);data[32]=ord("z");invalid.append(data)
+        for i,data in enumerate(invalid):
+            with self.subTest(i=i):
+                r=self.analyze(f"invalid-{i}.zip",data)
+                self.assertEqual(r["state"],"unsupported",r)
+                self.assertEqual(r["artifacts"],[])
+                self.assertTrue(r["package_scan"]["errors"])
+                self.assertEqual(r["package_scan"]["lpf2_containers"],[])
+        with patch("package_scan.MAX_EXPANDED",2):
+            r=self.analyze("budget.zip",good)
+        self.assertTrue(r["package_scan"]["errors"])
+        self.assertEqual(r["artifacts"],[])
+
     def test_bad_container_and_limits(self):
         r=self.analyze("bad.zip",b"PK\x03\x04bad")
         self.assertEqual(r["state"],"unsupported")
@@ -104,6 +199,16 @@ class Packages(unittest.TestCase):
             subprocess.run(["ubinize","-o",str(ubi),"-m","2048","-p","128KiB",str(conf)],check=True)
             r=lab.analyze(lab.hash_file(ubi),ubi)
             self.assertEqual(r["artifacts"][0]["sha"],lab.sha(elf),r)
+            r=self.analyze("a98.lpf",lpf2("A98",[("rootfs",ubi.read_bytes()),("kernel",b"opaque kernel"),("data",b"opaque data")]))
+            self.assertEqual(r["artifacts"][0]["sha"],lab.sha(elf),r)
+            self.assertIn("ubi",r["package_scan"]["formats"])
+            self.assertEqual(r["package_scan"]["lpf2_containers"][0]["partitions"][0]["checksum"],"verified")
+            stream=io.BytesIO()
+            with zipfile.ZipFile(stream,"w",compression=zipfile.ZIP_DEFLATED) as z:z.writestr("rootfs.ubi",ubi.read_bytes())
+            r=self.analyze("jbl.lpf",lpf2("A118",[("mtkupzip",stream.getvalue())]))
+            self.assertEqual(r["artifacts"][0]["sha"],lab.sha(elf),r)
+            self.assertIn("!/mtkupzip!/rootfs.ubi!/",r["artifacts"][0]["path"])
+
 
 class Catalog(unittest.TestCase):
     def test_curated_catalog(self):

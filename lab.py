@@ -28,7 +28,7 @@ WORKERS = max(1, min(8, int(os.environ.get("LAB_WORKERS", "4"))))
 POLL = max(20, int(os.environ.get("LAB_POLL_SECONDS", "300")))
 MAX_IMAGE = 128 * 1024**2
 MAX_MEMBER = 32 * 1024**2
-VERSION = 3
+VERSION = 4
 SCOPE = {"wifi_audio_image", "wifi_audio_image_v2", "wifi_audio_image_mcu", "wifi_audio_image_dsp"}
 WMRM_NAMES = re.compile(r"^(libwmrm\.so(?:\..*)?|wmrmplayer|multiplayer|a01controller|rootApp|libmvmsg\.so(?:\..*)?|liblpml_alsa\.so(?:\..*)?|liblpresample\.so(?:\..*)?)$")
 SYMBOLS = re.compile(r"wmrm_|WMRM|clock_(?:client|server)_loop|req_(?:play|ctrl)ts_adjust|DoSkew|GetRenderPTS|ExcessiveDriftCheck|EnPackage(?:PCM|MP3)|SwitchEncoder", re.I)
@@ -432,9 +432,11 @@ def analyze(digest,path):
             result["package_scan"]=report
             result["artifacts"]=scanner.artifacts
             found=any(a["version"] or a["symbols"] or PurePosixPath(a["path"]).name.startswith("libwmrm.so") for a in scanner.artifacts)
-            decoded=bool(set(report["formats"])-{"opaque","rar","android-sparse","ext-filesystem","zstd","zip","xz","gzip","cpio","tar","ubi","ubifs"})
+            decoded=bool(set(report["formats"])-{"opaque","rar","android-sparse","ext-filesystem","zstd","zip","xz","gzip","cpio","tar","ubi","ubifs","lpf2"})
             # A successfully enumerated archive is useful even if no target ELF was found.
             decoded=decoded or report["visited"]>1 or bool(result["artifacts"])
+            if kind=="lpf2" and not any(p["checksum"]=="verified" for m in report["lpf2_containers"] for p in m["partitions"]):
+                decoded=False
             result["state"]="partial" if decoded and (report["errors"] or report["unknown"]) else "analyzed" if decoded else "unsupported"
             result["detail"]=f"{', '.join(report['formats'])}; {report['visited']} entries; "+("WMRM evidence found" if found else "No WMRM evidence in inspected members")
             if report["errors"]: result["detail"]+="; "+str(len(report["errors"]))+" limits/errors (see package report)"

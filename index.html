@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.0</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.1</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -129,6 +129,11 @@ async function detail(digest){const body=openDetail('Firmware / '+short(digest))
  body.append(node('h3','Geregistreerde bronnen'));for(const s of d.sources)body.append(node('pre',s.key+'\n'+(s.products||'Onbekend project')));
  if(d.package_scan?.formats?.length){
  const p=d.package_scan;body.append(node('h3','Pakketstructuur'));paragraph(body,'Formaten',p.formats.join(', '));paragraph(body,'Items',p.visited);paragraph(body,'Overgeslagen',p.omitted);paragraph(body,'Uitgepakt (bytes)',num(p.expanded_bytes));
+ for(const m of p.lpf2_containers||[]){
+ const section=node('div');section.append(node('h3','LPF2 · '+m.platform));paragraph(section,'Container',m.path);paragraph(section,'Header-versie / partities',m.version+' / '+m.partition_count);paragraph(section,'Header / tussenruimte / achterloop (bytes)',[m.header_size,m.gap_bytes,m.trailing_bytes].join(' / '));
+ const w=node('div',null,'tablewrap');section.append(w);table(w,['Partitie','Offset','Bytes','Formaat','SHA-1'],m.partitions,x=>[x.name,'0x'+x.offset.toString(16),num(x.size),x.format||'—',x.checksum==='verified'?'Gecontroleerd':x.checksum==='mismatch'?'Komt niet overeen':'Niet gecontroleerd']);
+ const checks=node('details');checks.append(node('summary','Partitie-hashes en offsets'),node('pre',JSON.stringify(m.partitions,null,2)));section.append(checks);body.append(section);
+ }
  if(p.errors?.length)body.append(node('pre',p.errors.join('\n')));
  const members=node('details');members.append(node('summary','Bestandsinventaris ('+p.entries.length+')'));const wrap=node('div',null,'tablewrap');members.append(wrap);body.append(members);
  const useful=p.entries.filter(x=>x.format!=='file'&&x.format!=='opaque');table(wrap,['Pad','Formaat','Bytes'],useful.slice(0,250),x=>[x.path,x.format,num(x.size)]);
@@ -177,7 +182,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.0 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.1 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){

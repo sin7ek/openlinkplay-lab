@@ -1,5 +1,6 @@
 """Bounded, offline container inspection. Archive names are never filesystem paths."""
 import gzip
+import hashlib
 import lzma
 import re
 import stat
@@ -20,6 +21,9 @@ MAX_ENTRIES=10000
 MAX_DEPTH=5
 MAX_ELF=32*MIB
 MAX_ARTIFACTS=64
+LPF2_HEADER=0x310
+LPF2_RECORD=0x60
+LPF2_MAX_PARTS=8
 CANDIDATE=re.compile(r"wmrm|wiimu|linkplay|multiplayer|a01controller|rootApp|mvmsg|lpml|lpresample",re.I)
 MARKERS=re.compile(rb"LINKPLAY WMRM|wmrm_init|wmrm_sound_|WMRMClock|libwmrm\.so",re.I)
 
@@ -31,6 +35,7 @@ def safe_name(name):
     return str(p)
 
 def format_of(head):
+    if head.startswith(b"LPF2"): return "lpf2"
     if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"): return "zip"
     if head.startswith(b"\xfd7zXZ\x00"): return "xz"
     if head.startswith(b"\x1f\x8b"): return "gzip"
@@ -48,6 +53,43 @@ def format_of(head):
     if head.startswith(b"\x28\xb5\x2f\xfd"): return "zstd"
     return "opaque"
 
+def lpf2_header(header,size):
+    """Observed LPF2 v2 layout (A98/A118); not an official format specification."""
+    if len(header)!=LPF2_HEADER or header[:4]!=b"LPF2":
+        raise ValueError("Truncated or invalid LPF2 header")
+    platform=header[4:12].rstrip(b"\0")
+    version,count,reserved=struct.unpack_from("<BBH",header,12)
+    if not re.fullmatch(rb"[A-Za-z0-9._-]{1,8}",platform) or version!=2 or not 1<=count<=LPF2_MAX_PARTS or reserved:
+        raise ValueError("Unsupported LPF2 platform or header layout")
+    parts=[]
+    names=set()
+    for i in range(count):
+        start=16+i*LPF2_RECORD
+        record=header[start:start+LPF2_RECORD]
+        raw_name=record[:16].rstrip(b"\0")
+        digest=record[16:88].rstrip(b"\0")
+        if not re.fullmatch(rb"[A-Za-z0-9_][A-Za-z0-9._-]{0,15}",raw_name):
+            raise ValueError(f"Invalid LPF2 partition name in record {i}")
+        name=raw_name.decode("ascii")
+        if name in names: raise ValueError("Duplicate LPF2 partition name")
+        names.add(name)
+        if not re.fullmatch(rb"[0-9a-fA-F]{40}",digest):
+            raise ValueError(f"Unsupported LPF2 digest field in {name}")
+        offset,length=struct.unpack_from("<II",record,88)
+        if offset<LPF2_HEADER or not length or length>MAX_INPUT or offset+length>size:
+            raise ValueError(f"LPF2 partition {name} outside file or size limit")
+        parts.append(dict(name=name,offset=offset,size=length,expected_sha1=digest.decode("ascii").lower(),checksum="not_checked"))
+    previous=LPF2_HEADER
+    gaps=0
+    for part in sorted(parts,key=lambda p:p["offset"]):
+        if part["offset"]<previous: raise ValueError("Overlapping LPF2 partitions")
+        gaps+=part["offset"]-previous
+        previous=part["offset"]+part["size"]
+    if min(p["offset"] for p in parts)!=LPF2_HEADER:
+        raise ValueError("Unsupported LPF2 first payload offset")
+    return dict(platform=platform.decode("ascii"),version=version,partition_count=count,
+                header_size=LPF2_HEADER,partitions=parts,gap_bytes=gaps,trailing_bytes=size-previous)
+
 def interesting(name):
     return bool(CANDIDATE.search(PurePosixPath(name).name))
 
@@ -56,7 +98,7 @@ class Scan:
         self.tmp=Path(tmp);self.artifact=artifact;self.squashfs=squashfs
         self.entries=[];self.artifacts=[];self.errors=[];self.omitted=0;self.unknown=0
         self.expanded=0;self.visited=0;self.deadline=time.monotonic()+300
-        self.formats=set();self.artifact_paths=set()
+        self.formats=set();self.artifact_paths=set();self.lpf2_containers=[]
     def check(self):
         if time.monotonic()>self.deadline: raise ValueError("Package analysis time budget exhausted")
         if self.expanded>MAX_EXPANDED: raise ValueError("Package expansion budget exhausted")
@@ -100,7 +142,7 @@ class Scan:
             data=head+source.read(size-len(head));self.expanded+=len(data);self.check()
             if len(data)!=size: raise ValueError("Truncated ELF")
             self.add_elf(name,data);return
-        if kind in {"zip","tar","xz","gzip","cpio","ubi","ubifs","squashfs","uimage","zstd"}:
+        if kind in {"lpf2","zip","tar","xz","gzip","cpio","ubi","ubifs","squashfs","uimage","zstd"}:
             with tempfile.NamedTemporaryFile(dir=self.tmp) as f:
                 self.copy(source,f,head,size);f.flush()
                 self.file(Path(f.name),name,depth)
@@ -118,7 +160,9 @@ class Scan:
         self.record(name,kind,size)
         if size>MAX_INPUT: raise ValueError("Input exceeds 768 MiB")
         try:
-            if kind=="zip":
+            if kind=="lpf2":
+                self.lpf2(path,name,depth)
+            elif kind=="zip":
                 self.zip(path,name,depth)
             elif kind=="tar":
                 with tarfile.open(path,"r:") as tf:
@@ -162,6 +206,40 @@ class Scan:
                 self.unknown+=1;self.issue(name,"format not decoded")
         except (OSError,ValueError,RuntimeError,EOFError,struct.error,tarfile.TarError,zipfile.BadZipFile,lzma.LZMAError,subprocess.TimeoutExpired) as exc:
             self.issue(name,exc)
+    def lpf2(self,path,name,depth):
+        # Validate all ranges BEFORE copying any partition. No mounting or execution.
+        with path.open("rb") as source:
+            meta=lpf2_header(source.read(LPF2_HEADER),path.stat().st_size)
+            meta["path"]=name
+            self.lpf2_containers.append(meta)
+            for part in meta["partitions"]:
+                self.check()
+                label=name+"!/"+part["name"]
+                source.seek(part["offset"])
+                part["format"]=format_of(source.read(min(1100,part["size"])))
+                source.seek(part["offset"])
+                try:
+                    with tempfile.NamedTemporaryFile(dir=self.tmp) as f:
+                        # Verify the apparent SHA-1 against the exact bounded payload.
+                        # This checks integrity, not authenticity or a vendor signature.
+                        h=hashlib.sha1(usedforsecurity=False);h256=hashlib.sha256()
+                        remaining=part["size"]
+                        while remaining:
+                            block=source.read(min(MIB,remaining))
+                            if not block: raise ValueError("Truncated LPF2 partition")
+                            remaining-=len(block);self.expanded+=len(block);self.check()
+                            h.update(block);h256.update(block);f.write(block)
+                        f.flush()
+                        part["sha1"]=h.hexdigest();part["sha256"]=h256.hexdigest()
+                        if part["sha1"]!=part["expected_sha1"]:
+                            part["checksum"]="mismatch"
+                            self.record(label,part["format"],part["size"])
+                            self.issue(label,"LPF2 payload SHA-1 mismatch; recursive inspection skipped")
+                            continue
+                        part["checksum"]="verified"
+                        self.file(Path(f.name),label,depth+1)
+                except (OSError,ValueError,RuntimeError,EOFError,struct.error,subprocess.TimeoutExpired) as exc:
+                    self.issue(label,exc)
     def zip(self,path,name,depth):
         # Cap central directory before zipfile allocates all member records.
         with path.open("rb") as f:
@@ -224,4 +302,5 @@ class Scan:
             if p.returncode: self.issue(name,f"UBI reader exit {p.returncode}")
     def report(self):
         return dict(formats=sorted(self.formats),entries=self.entries,errors=self.errors,
-                    omitted=self.omitted,expanded_bytes=self.expanded,unknown=self.unknown,visited=self.visited)
+                    omitted=self.omitted,expanded_bytes=self.expanded,unknown=self.unknown,visited=self.visited,
+                    lpf2_containers=self.lpf2_containers)

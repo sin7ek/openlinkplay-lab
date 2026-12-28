@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.0
+# OpenLinkplay Lab v0.3.1
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,28 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.0 .
+docker build -t openlinkplay-lab:0.3.1 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.0` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.1` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.1 — LPF2-containers
+
+Firmware met magic `LPF2` wordt herkend ongeacht de extensie. De parser
+ondersteunt de uit aangeleverde A98- en A118-headers afgeleide v2-layout
+(0x310-byte header, maximaal acht 0x60-byte partitierecords).
+Hij controleert alle bereiken en overlap voordat er bytes worden uitgepakt,
+vergelijkt de vermoedelijke SHA-1 met de exacte payload en bewaart ook SHA-256.
+Een afwijkende checksum wordt gemeld; die partitie wordt niet verder uitgepakt.
+Dit is geen controle van een digitale handtekening of bewijs van authenticiteit.
+Geldige partities worden met de bestaande ZIP-, UBI/UBIFS- en ELF-analyse
+onderzocht. De platformnaam uit de header wordt apart getoond; die is niet
+noodzakelijk hetzelfde als de modelnaam in een catalogus.
+De detailweergave en `/export/package-scans.json` tonen de partities, offsets,
+formaten, checksums en eventuele overgebleven bytes. Niet-ondersteunde
+partities worden zichtbaar als gedeeltelijke analyse. Het archief blijft
+read-only. Na de upgrade voert de worker eenmaal een nieuwe analyse uit
+(analyzer-revisie 4); opnieuw downloaden is niet nodig.
 
 ## Nieuw in 0.3.0 — A98 en Quasar
 
@@ -75,14 +93,14 @@ Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.0` in Portainer en deploy zonder Re-pull
 
 ### Alle directe bestanden downloaden op Tower
 
-Na publicatie van 0.3.0 en een Portainer-repull:
+Na publicatie van 0.3.1 en een Portainer-repull:
 
 ```bash
 install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports
 docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges \
   --read-only --memory 256m --cpus 1 --pids-limit 64 \
   -v /mnt/blackpool/openlinkplay/imports:/imports \
-  ghcr.io/sin7ek/openlinkplay-lab:0.3.0 python /app/ota.py download all
+  ghcr.io/sin7ek/openlinkplay-lab:0.3.1 python /app/ota.py download all
 ```
 
 Dit probeert 81 vaste publieke bestanden: 19 Quasar-images, 39 JSON's,

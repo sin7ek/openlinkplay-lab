@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+- Recognize LPF2 containers and the observed A98/A118 v2 partition table, independent of file extension.
+- Validate partition bounds, overlap, names and apparent SHA-1; record SHA-256; recurse into verified UBI/ZIP payloads using existing limits.
+- Show LPF2 platform, partition inventory, checksum states and trailing/gap byte counts in details and JSON exports.
+- Bump analyzer revision to 4 for automatic reanalysis of archived images.
+- Add synthetic LPF2 and wrapped UBI/ZIP tests; real five firmware files remain on the archive server.
+
 ## 0.3.0
 - Public Quasar snapshot: 19 firmware packages, 39 companion/catalog JSON documents, expected SHA-256 and exact sizes.
 - Hardware documentation and product photographs; Audio Pro WiiM Edition release-note leads.
