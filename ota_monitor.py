@@ -1,0 +1,342 @@
+"""Read-only local OTA inventory and passive classic Ethernet PCAP metadata.
+
+No firmware install, arbitrary HTTP command, TLS interception or raw capture storage.
+The observer consumes an owner-supplied router stream, not the Docker bridge.
+"""
+import argparse
+import concurrent.futures
+import ipaddress
+import json
+import os
+import re
+import sqlite3
+import ssl
+import struct
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import build_opener, ProxyHandler, HTTPSHandler, Request
+from ota import NoRedirect
+
+DB = Path(os.environ.get("LAB_OTA_DB", "/db/ota-monitor.sqlite"))
+IPS = tuple("192.168.1." + str(i) for i in range(130, 138))
+INTERVAL = max(60, min(3600, int(os.environ.get("LAB_OTA_POLL_SECONDS", "300"))))
+MAX_REPLY = 65536
+MAX_FRAME = 262144
+RETENTION = 90 * 86400
+FIELDS = ("DeviceName", "project", "priv_prj", "project_build_name", "branch",
+          "hardware", "firmware", "Release", "wmrm_version", "wmrm_sub_ver",
+          "wmrm_capability", "ota_api_ver", "ota_interface_ver", "VersionUpdate",
+          "NewVer", "update_check_count", "uart_pass_port", "communication_port",
+          "mcu_ver", "dsp_ver")
+COMMANDS = ("getStatusEx", "getMvRemoteUpdateDeviceOtaInfo",
+            "getMvRemoteUpdateStatus", "GetUpdateServer")
+VENDOR = ("linkplay.com", "linkplay.co", "wiimhome.com", "rakoit.com", "uyesee.com")
+CLOUD = ("cloudfront.net", "cloudfront.cn", "amazonaws.com", "amazonaws.com.cn")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+PORTS = {53, 80, 443, 4443, 8020}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS devices(ip TEXT PRIMARY KEY, checked INTEGER NOT NULL,
+  last_seen INTEGER, status TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY, time INTEGER NOT NULL,
+  ip TEXT NOT NULL, field TEXT NOT NULL, old TEXT, new TEXT);
+CREATE TABLE IF NOT EXISTS hosts(hour INTEGER, ip TEXT, host TEXT, method TEXT,
+  count INTEGER NOT NULL, PRIMARY KEY(hour,ip,host,method));
+CREATE TABLE IF NOT EXISTS traffic(hour INTEGER, ip TEXT, direction TEXT,
+  packets INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(hour,ip,direction));
+CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY, time INTEGER NOT NULL, data TEXT NOT NULL);
+"""
+
+def connect(write=True):
+    if write:
+        DB.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(DB, timeout=15)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.executescript(SCHEMA)
+    else:
+        c = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
+
+def meta(c, key, value):
+    c.execute("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+              (key, str(value)))
+
+def clean(value):
+    if type(value) not in (str,int): return None
+    s = str(value).strip()
+    return s if 0 < len(s) <= 128 and all(ch.isprintable() for ch in s) else None
+
+def hostname(raw):
+    try:
+        h = raw.decode("ascii").lower().rstrip(".") if isinstance(raw,bytes) else raw.lower().rstrip(".")
+    except (UnicodeError, AttributeError): return None
+    if len(h)>253 or not HOST_RE.fullmatch(h): return None
+    if not any(h==s or h.endswith("."+s) for s in VENDOR+CLOUD): return None
+    if ".iot." in h and h.endswith(".amazonaws.com"):
+        return "*.iot."+h.split(".iot.",1)[1]
+    parts = h.split(".")
+    # Keep ordinary fixed vendor/CDN names, mask apparent unique identifiers.
+    for i, p in enumerate(parts):
+        if len(p)>24 or re.fullmatch(r"[a-f0-9]{12,}",p): parts[i]="*"
+    return ".".join(parts)
+
+def classification(host):
+    return "OTA candidate" if "ota" in host or host.startswith("rlsd.") else "Vendor/cloud; purpose unknown"
+
+def status_request(ip, port, command):
+    if ip not in IPS or port not in (443,80,4443) or command not in COMMANDS:
+        raise ValueError("outside fixed read-only device scope")
+    # Local Linkplay certificates may be self-signed; no credentials, no redirects.
+    ctx = ssl._create_unverified_context()
+    client = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=ctx))
+    scheme = "http" if port==80 else "https"
+    with client.open(Request(f"{scheme}://{ip}:{port}/httpapi.asp?command={command}",
+                             headers={"Accept":"application/json, text/plain","Connection":"close"}), timeout=3) as r:
+        body = r.read(MAX_REPLY+1)
+        if len(body)>MAX_REPLY: raise ValueError("oversized local reply")
+    text = body.decode("utf-8").strip()
+    try: return json.loads(text)
+    except ValueError: return text
+
+def poll_device(ip):
+    result = {"ip":ip,"status":"unreachable / unsupported","data":{}}
+    for port in (443,80,4443):
+        try:
+            d=status_request(ip,port,"getStatusEx")
+            if not isinstance(d,dict) or not d.get("project") or not d.get("firmware"):
+                continue
+        except (OSError,ValueError): continue
+        result["status"]="online"
+        data={k:clean(d.get(k)) for k in FIELDS}
+        data["api_port"]=port
+        for cmd in COMMANDS[1:]:
+            try:
+                reply=status_request(ip,port,cmd)
+                if cmd=="GetUpdateServer":
+                    if isinstance(reply,str):
+                        p=urlsplit(reply)
+                        if p.scheme in ("http","https") and p.hostname and not p.username and not p.password:
+                            data["update_server"]=hostname(p.hostname)
+                elif cmd=="getMvRemoteUpdateStatus":
+                    if type(reply) in (str,int) and re.fullmatch(r"[0-9]{1,4}",str(reply)):
+                        data["ota_status_code"]=str(reply)
+                elif isinstance(reply,dict):
+                    data["ota_firmware"]=clean(reply.get("fwVersion"))
+                    data["ota_schema_version"]=clean(reply.get("version"))
+                    images=reply.get("imgList")
+                    if isinstance(images,list):
+                        data["ota_images"]=[{"name":clean(x.get("imgName")),"version":clean(x.get("imgVersion"))}
+                                            for x in images[:32] if isinstance(x,dict)]
+            except (OSError,ValueError): pass
+        result["data"]=data
+        break
+    return result
+
+def store_device(c, row, stamp):
+    ip=row["ip"]
+    if ip not in IPS: raise ValueError("outside monitor scope")
+    old=c.execute("SELECT * FROM devices WHERE ip=?",(ip,)).fetchone()
+    data=row["data"]
+    if row["status"]=="online":
+        previous=json.loads(old["data"]) if old else {}
+        for field in ("firmware","project","priv_prj","project_build_name","wmrm_version",
+                      "wmrm_sub_ver","wmrm_capability","ota_firmware","update_server","uart_pass_port"):
+            new=data.get(field)
+            if new is not None and new!=previous.get(field):
+                c.execute("INSERT INTO changes(time,ip,field,old,new) VALUES (?,?,?,?,?)",
+                          (stamp,ip,field,previous.get(field),new))
+        seen=stamp
+    else:
+        # Keep last known inventory and explicitly distinguish stale/offline.
+        data=json.loads(old["data"]) if old else {}
+        seen=old["last_seen"] if old else None
+    c.execute("INSERT INTO devices VALUES(?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET checked=excluded.checked,last_seen=excluded.last_seen,status=excluded.status,data=excluded.data",
+              (ip,stamp,seen,row["status"],json.dumps(data,ensure_ascii=True)))
+
+def prune(c, now):
+    c.execute("DELETE FROM hosts WHERE hour<?",(now-RETENTION,))
+    c.execute("DELETE FROM traffic WHERE hour<?",(now-RETENTION,))
+    # Bound evidence and device-change history even under unexpected noisy traffic.
+    c.execute("DELETE FROM hosts WHERE rowid IN (SELECT rowid FROM hosts ORDER BY hour DESC,rowid DESC LIMIT -1 OFFSET 50000)")
+    c.execute("DELETE FROM changes WHERE id IN (SELECT id FROM changes ORDER BY id DESC LIMIT -1 OFFSET 10000)")
+
+def monitor(once=False):
+    while True:
+        stamp=int(time.time())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            result=list(pool.map(poll_device,IPS))
+        with connect() as c:
+            for row in result: store_device(c,row,stamp)
+            meta(c,"poll_last",stamp);prune(c,stamp)
+        print(f"OTA poll: {sum(x['status']=='online' for x in result)}/{len(IPS)} reachable",flush=True)
+        if once:return
+        time.sleep(INTERVAL)
+
+def dns_names(data):
+    if len(data)<12:return []
+    _,flags,qd,_,_,_=struct.unpack_from("!6H",data)
+    if flags&0x8000 or not 1<=qd<=16:return []
+    pos=12;names=[]
+    for _ in range(qd):
+        labels=[]
+        while pos<len(data):
+            size=data[pos];pos+=1
+            if size==0:break
+            if size>63 or pos+size>len(data) or len(labels)>=32:return names
+            labels.append(data[pos:pos+size]);pos+=size
+        else:return names
+        if pos+4>len(data):return names
+        pos+=4
+        host=hostname(b".".join(labels))
+        if host:names.append(host)
+    return names
+
+def tls_names(data):
+    if len(data)<44 or data[0]!=22 or data[1]!=3 or data[5]!=1:return []
+    record_len=int.from_bytes(data[3:5],"big")
+    end=9+int.from_bytes(data[6:9],"big")
+    if end>5+record_len or end>len(data) or record_len>18432 or end<44:return []
+    pos=43;pos+=1+data[pos]
+    if pos+2>end:return []
+    pos+=2+int.from_bytes(data[pos:pos+2],"big")
+    if pos>=end:return []
+    pos+=1+data[pos]
+    if pos+2>end:return []
+    ext_end=pos+2+int.from_bytes(data[pos:pos+2],"big");pos+=2
+    if ext_end!=end:return []
+    names=[]
+    while pos+4<=ext_end:
+        kind,length=struct.unpack_from("!HH",data,pos);pos+=4;stop=pos+length
+        if stop>ext_end:return []
+        if kind==0 and length>=2:
+            if pos+2+int.from_bytes(data[pos:pos+2],"big")!=stop:return []
+            cursor=pos+2
+            while cursor+3<=stop:
+                typ=data[cursor];n=int.from_bytes(data[cursor+1:cursor+3],"big");cursor+=3
+                if cursor+n>stop:return []
+                if typ==0:
+                    host=hostname(data[cursor:cursor+n])
+                    if host:names.append(host)
+                cursor+=n
+        pos=stop
+    return names
+
+def frame_info(frame):
+    if len(frame)<14:return None
+    typ=int.from_bytes(frame[12:14],"big");pos=14
+    for _ in range(2):
+        if typ not in (0x8100,0x88a8):break
+        if len(frame)<pos+4:return None
+        typ=int.from_bytes(frame[pos+2:pos+4],"big");pos+=4
+    if typ!=0x0800 or len(frame)<pos+20:return None
+    v=frame[pos];ihl=(v&15)*4
+    if v>>4!=4 or ihl<20 or len(frame)<pos+ihl:return None
+    total=int.from_bytes(frame[pos+2:pos+4],"big")
+    if total<ihl or int.from_bytes(frame[pos+6:pos+8],"big")&0x3fff:return None
+    src=str(ipaddress.IPv4Address(frame[pos+12:pos+16]))
+    dst=str(ipaddress.IPv4Address(frame[pos+16:pos+20]))
+    # Observe external flows and device DNS to local resolver; don't report other LAN traffic.
+    if src in IPS: ip,other,direction=src,dst,"out"
+    elif dst in IPS: ip,other,direction=dst,src,"in"
+    else:return None
+    proto=frame[pos+9];data=frame[pos+ihl:pos+total]
+    if proto not in (6,17) or len(data)<8:return None
+    sport,dport=struct.unpack_from("!HH",data)
+    if not ({sport,dport}&PORTS):return None
+    if 53 not in (sport,dport) and ipaddress.IPv4Address(other).is_private:return None
+    names=[]
+    if direction=="out":
+        if proto==17 and dport==53:
+            names=[(h,"dns") for h in dns_names(data[8:])]
+        elif proto==6 and len(data)>=20:
+            offset=(data[12]>>4)*4
+            if 20<=offset<=len(data):
+                payload=data[offset:]
+                if dport in (443,4443): names=[(h,"tls-sni") for h in tls_names(payload)]
+                elif dport in (80,8020) and payload.startswith((b"GET ",b"HEAD ",b"POST ")):
+                    # Do not keep paths, query strings, cookies, headers or credentials.
+                    head=payload[:8192].split(b"\r\n\r\n",1)[0].split(b"\r\n")
+                    for line in head[1:]:
+                        if line.lower().startswith(b"host:"):
+                            h=hostname(line[5:].strip().split(b":",1)[0])
+                            if h:names.append((h,"http-host"))
+                            break
+    return ip,direction,total,names
+
+def packets(stream):
+    header=stream.read(24)
+    if len(header)!=24:raise ValueError("missing classic PCAP global header")
+    orders={b"\xd4\xc3\xb2\xa1":"<",b"\xa1\xb2\xc3\xd4":">",b"\x4d\x3c\xb2\xa1":"<",b"\xa1\xb2\x3c\x4d":">"}
+    order=orders.get(header[:4])
+    if not order:raise ValueError("classic PCAP required (not pcapng)")
+    major,minor,_,_,snap,link=struct.unpack(order+"HHIIII",header[4:])
+    if (major,minor)!=(2,4) or link!=1 or not 0<snap<=MAX_FRAME:
+        raise ValueError("Ethernet PCAP with snaplen <=262144 required")
+    while True:
+        h=stream.read(16)
+        if not h:return
+        if len(h)!=16:raise ValueError("truncated packet header")
+        ts,_,size,wire=struct.unpack(order+"IIII",h)
+        if size>snap or size>wire:raise ValueError("invalid packet length")
+        data=stream.read(size)
+        if len(data)!=size:raise ValueError("truncated packet")
+        yield ts,data
+
+def observe(stream):
+    from collections import Counter
+    hosts=Counter();traffic=Counter();latest=None;last_flush=time.monotonic();n=0
+    def flush():
+        nonlocal last_flush
+        if not traffic:return
+        with connect() as c:
+            c.executemany("INSERT INTO hosts VALUES(?,?,?,?,?) ON CONFLICT(hour,ip,host,method) DO UPDATE SET count=count+excluded.count",
+                          [(*k,v) for k,v in hosts.items()])
+            grouped={}
+            for (hour,ip,direction,kind),v in traffic.items():grouped.setdefault((hour,ip,direction),{})[kind]=v
+            c.executemany("INSERT INTO traffic VALUES(?,?,?,?,?) ON CONFLICT(hour,ip,direction) DO UPDATE SET packets=packets+excluded.packets,bytes=bytes+excluded.bytes",
+                          [(*k,v.get("packets",0),v.get("bytes",0)) for k,v in grouped.items()])
+            prev=c.execute("SELECT value FROM meta WHERE key='capture_last'").fetchone()
+            meta(c,"capture_last",max(latest,int(prev[0]) if prev else 0))
+            meta(c,"ingest_last",int(time.time()));prune(c,int(time.time()))
+        hosts.clear();traffic.clear();last_flush=time.monotonic()
+    try:
+        for ts,frame in packets(stream):
+            info=frame_info(frame)
+            if not info or ts>time.time()+300 or ts<time.time()-RETENTION:continue
+            ip,direction,total,names=info;hour=ts//3600*3600;latest=max(latest or ts,ts);n+=1
+            traffic[hour,ip,direction,"packets"]+=1;traffic[hour,ip,direction,"bytes"]+=total
+            for host,method in names:hosts[hour,ip,host,method]+=1
+            if n==1 or n%1000==0 or time.monotonic()-last_flush>=15:flush()
+    finally:flush()
+    return n
+
+def report():
+    result={"scope":list(IPS),"poll_interval":INTERVAL,"meta":{},"devices":[],"changes":[],"hosts":[],"traffic":[],"probes":[]}
+    if not DB.exists():return result
+    with connect(False) as c:
+        result["meta"]=dict(c.execute("SELECT key,value FROM meta"))
+        for r in c.execute("SELECT * FROM devices ORDER BY ip"):
+            item=dict(r);item["data"]=json.loads(item["data"]);result["devices"].append(item)
+        result["changes"]=[dict(r) for r in c.execute("SELECT * FROM changes ORDER BY id DESC LIMIT 200")]
+        result["hosts"]=[dict(r,classification=classification(r["host"])) for r in c.execute("SELECT ip,host,method,sum(count) AS count,min(hour) AS first_hour,max(hour) AS last_hour FROM hosts GROUP BY ip,host,method ORDER BY last_hour DESC LIMIT 500")]
+        result["traffic"]=[dict(r) for r in c.execute("SELECT * FROM traffic WHERE hour>=? ORDER BY hour DESC LIMIT 784",(int(time.time())-48*3600,))]
+        result["probes"]=[dict(json.loads(r["data"]),time=r["time"]) for r in c.execute("SELECT * FROM probes ORDER BY time DESC,id")]
+    return result
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action",choices=("monitor","observe","report","probe-sources"));p.add_argument("--once",action="store_true")
+    args=p.parse_args()
+    if args.action=="monitor":monitor(args.once)
+    elif args.action=="observe":print(f"Observed packets: {observe(sys.stdin.buffer)}",flush=True)
+    elif args.action=="report":print(json.dumps(report(),indent=2))
+    else:
+        from ota_sources import probe_all
+        probe_all()
+if __name__=="__main__":main()

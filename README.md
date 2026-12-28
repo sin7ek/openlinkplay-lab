@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.2
+# OpenLinkplay Lab v0.3.3
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -24,9 +24,9 @@ databasemap (inclusief eventuele SQLite WAL-bestanden), bewerk de stack in
 Portainer en vervang de volledige compose door [compose.yaml](compose.yaml).
 Bij een succesvolle publicatie kun je hierna **Re-pull image and redeploy**
 gebruiken. De DB, mirror en archive mounts blijven op dezelfde plek.
-De database wordt niet gewist; analyzer 3 voegt een pakketrapportkolom toe en
-heranalyseert de oude images. Wacht tot de fase weer IDLE is. Vanaf 0.2.0 is de
-compose ongewijzigd: bij gebruik van :latest volstaat Re-pull image and redeploy.
+De database wordt niet gewist. De upgrade van 0.3.2 naar 0.3.3 wijzigt de
+firmware-analyserversie niet en vereist geen nieuwe analyse. Vanaf 0.3.3 is de compose uitgebreid met de monitor. Vervang de stack éénmalig
+door de nieuwe compose; daarna volstaat Re-pull image and redeploy bij :latest.
 
 **Nieuwe installatie:** Stacks → Add stack → Web editor → plak compose.yaml.
 De bestaande S3-inventaris en mirror moeten onder `/mnt/blackpool/openlinkplay`
@@ -40,10 +40,108 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.2 .
+docker build -t openlinkplay-lab:0.3.3 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.2` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.3` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.3 — OTA-monitor & archiefbronnen
+
+De nieuwe derde service `openlinkplay-lab-monitor` pollt standaard elke vijf
+minuten uitsluitend de acht lokale adressen 192.168.1.130 t/m 192.168.1.137.
+Alleen `getStatusEx`, `getMvRemoteUpdateDeviceOtaInfo`,
+`getMvRemoteUpdateStatus` en `GetUpdateServer` worden gelezen; geen
+updatecheck-trigger, instellingen, UART-commando's of firmware-installatie.
+De bekende lokale HTTPS-poorten 443/4443 en HTTP 80 worden geprobeerd,
+zonder redirects of tokens. Zelfondertekende certificaten op deze vaste
+lokale IP's zijn toegestaan. Audio Pro met verplichte clientcertificaten
+kan nog onbereikbaar zijn. Het overzicht behoudt laatst waargenomen metadata
+en geeft de bereikbaarheid en tijd van de laatste poll expliciet aan.
+
+Het project wordt rechtstreeks uit de API opgehaald, inclusief `priv_prj`,
+`project_build_name` en `branch` indien gerapporteerd. De getoonde
+`WiiM_Ultra` uit Arylic Update Tool 1.1.8 is een project-ID, geen bewijs
+dat die tool op een Ultra firmware kan installeren. Voor WiiM Mini is
+`Muzo_Mini` een eerder waargenomen project-ID; voor Arylic S50A
+`ARYLIC_S50A`. MCU/DSP-versies en `uart_pass_port` zijn eveneens zichtbaar.
+
+De monitor gebruikt een aparte SQLite-database `ota-monitor.sqlite`
+in dezelfde persistente databasemap. De analyserversie blijft 5:
+geen heranalyse nodig voor deze release. De webservice leest alleen
+de monitorgegevens, ook via `/api/ota-monitor` en
+`/export/ota-monitor.json`. Houd de webinterface op een vertrouwd LAN.
+
+### OpenWrt-capture (optioneel; noodzakelijk voor netwerkobservaties)
+
+Een Docker bridge op Tower ziet het internetverkeer van andere apparaten
+niet zomaar. Gebruik daarom de router die het verkeer werkelijk doorstuurt.
+Op de hoofdrouter moet tcpdump aanwezig zijn. Controleer `br-lan` en
+de gateway. Op Tower:
+
+```bash
+ROUTER=$(ip -4 route show default | awk 'NR==1 {print $3}')
+ssh -T root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - '(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)'" |
+  docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe
+```
+
+De opdracht staat ook onder de kopieerknop in de webinterface. Start
+één stream, niet meerdere tegelijk. De SSH-verbinding vraagt zo nodig om
+het bestaande routerwachtwoord; geen credentials in de repository of
+container. Ctrl+C stopt alleen de stream. De capture kan niet zonder
+routerstream of eerder opgeslagen PCAP automatisch verkeer observeren.
+
+Voor continu gebruik: eerst SSH-sleutelauthenticatie op je eigen router en
+de hostkey controleren. Gebruik vervolgens in Unraid User Scripts (At
+Startup of Array Start, nadat Docker beschikbaar is) een script met
+onderstaande reconnect-loop, bijvoorbeeld met een bestaande dedicated
+routertoegang. Geen wachtwoord in het script of Docker mount.
+
+```bash
+#!/bin/bash
+ROUTER=$(ip -4 route show default | awk 'NR==1 {print $3}')
+while true; do
+  if docker inspect -f '{{.State.Running}}' openlinkplay-lab-monitor 2>/dev/null | grep -qx true; then
+    ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - '(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)'" |
+      docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe
+  fi
+  sleep 30
+done
+```
+
+Metadata: UDP-DNS-vragen, complete (niet gefragmenteerde) TCP TLS
+ClientHello-SNI, duidelijke HTTP Host-header, geselecteerde poorttotalen
+per apparaat per uur. Alleen vaste vendor/cloud-domeinsuffixen worden
+geïndexeerd; opaque identifiers worden waar mogelijk gemaskeerd. Geen
+HTTP-paden, query's, TLS-decryptie, MAC/UUID, credentials of raw PCAP in de DB.
+Verkeer / domeinen worden 90 dagen bewaard; de hostlijst is begrensd op
+50.000 uurverwijzingen en de wijzigingshistorie op 10.000 regels. Een domein
+of grote hoeveelheid verkeer is op zichzelf geen OTA-bewijs. Geen IPv6,
+QUIC-SNI, TCP-reassembly, encrypted DNS, ECH of hardware-offload-bypass.
+Live monitoring moet nog op de doelrouter getest worden. Een bestaande
+Ethernet-PCAP kan éénmalig via dezelfde `observe`-stdin worden ingevoerd;
+herhaalde invoer telt dezelfde pakketten opnieuw mee. Geen automatische
+firmwaredownload uit versleuteld HTTPS-verkeer.
+
+### Nog niet volledig onderzochte publieke updatebronnen
+
+```bash
+docker exec openlinkplay-lab-monitor python /app/ota_monitor.py probe-sources
+```
+
+De eenmalige, handmatig gestarte test gebruikt uitsluitend vaste
+gedocumenteerde URL's: oude 7688-catalogi op s000 en s001, een s011 MCU-link,
+legacy redirects, Rakoit/Uyesee, Linkplay release-CDN, de China S3-bucket
+uit de publieke Audio Pro update-tool-link, en reeds bekende moderne OTA-API's.
+De China S3-test vraagt alleen de eerste publieke lijstpagina op; er wordt
+geen verdere pagina- of objectenumeratie gestart. GET/HEAD is beperkt,
+geen redirects, geen authenticatie of project-/apparaat-ID-gissingen,
+geen automatische retry op 403. De resultaten staan in de monitor en
+JSON-export; HTTP 200 / JSON is niet automatisch een firmwarecatalogus.
+Deze bronnen zijn leads, geen claim dat ze bereikbaar of volledig leeggehaald zijn.
+Expliciet gepubliceerde binaries blijven downloadbaar via OTA & imports.
+
+Zie [UART-tool onderzoeksnotitie](UART_TOOL.md) voor de statische
+observaties over TCP 8899. Het Lab stuurt geen UART-commando's.
 
 ## Nieuw in 0.3.2 — Deep Firmware Analysis
 

@@ -48,3 +48,23 @@ services:
     cpus: 8.0
     pids_limit: 128
     stop_grace_period: 30s
+
+  monitor:
+    image: ${LAB_IMAGE:-ghcr.io/sin7ek/openlinkplay-lab:latest}
+    container_name: openlinkplay-lab-monitor
+    command: ["python", "/app/ota_monitor.py", "monitor"]
+    restart: unless-stopped
+    user: "99:100"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      LAB_OTA_POLL_SECONDS: "${LAB_OTA_POLL_SECONDS:-300}"
+      LAB_OTA_DB: /db/ota-monitor.sqlite
+    volumes:
+      - /mnt/user/appdata/openlinkplay-lab/database:/db
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 64

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+- Dedicated read-only OTA monitor for eight fixed LAN addresses, project/build and firmware/WMRM fields, OTA status and timestamped changes.
+- Passive Ethernet IPv4 PCAP stream consumer, allowlisted host metadata and hourly IP traffic totals; no raw capture/payload persistence.
+- One-shot public archive probe inventory, including old 7688 servers, release CDN and documented China S3 bucket.
+- New monitor tab, JSON export, separate SQLite DB and Portainer service; existing firmware analyzer revision 5 unchanged.
+- Static Arylic UART tool evidence; no executable included or run.
+
 ## 0.3.2
 - Bounded lightweight metadata for ELF files regardless of path in UBIFS, ZIP, tar and CPIO: architecture, hashes, direct dependencies and fixed protocol/audio indicators.
 - Broaden detailed component selection to Quasar and audio executables; preserve WMRM evidence checks and legacy A31 analysis.

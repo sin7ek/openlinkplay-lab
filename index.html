@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.2</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.3</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -58,7 +58,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <div class="progress"><div id="progressFill" style="width:0%"></div></div>
 <div id="counts" class="small"></div><div id="notice"></div>
 </section>
-<nav><button class="active" data-tab="overview">Overzicht</button><button data-tab="firmware">Firmware</button><button data-tab="wmrm">WMRM-codegroepen</button><button data-tab="compare">Vergelijken</button><button data-tab="components">Componenten</button><button data-tab="ota">OTA &amp; imports</button></nav>
+<nav><button class="active" data-tab="overview">Overzicht</button><button data-tab="firmware">Firmware</button><button data-tab="wmrm">WMRM-codegroepen</button><button data-tab="compare">Vergelijken</button><button data-tab="components">Componenten</button><button data-tab="ota">OTA &amp; imports</button><button data-tab="monitor">OTA-monitor</button></nav>
 <section id="overview">
 <div class="bars"><div class="panel"><div class="mini"><h2>Firmwarefamilies</h2><div class="small">Aantal bronverwijzingen</div></div><div id="families"></div></div>
 <div class="panel"><h2>Aangetroffen WMRM-versies</h2><div id="versions"></div><h3>Archiefstatus</h3><div id="archiveStatus"></div><h3>Exporteer</h3><div class="toolbar"><a class="button" href="/export/images.csv">Firmware CSV</a><a class="button" href="/export/wmrm.csv">WMRM CSV</a><a class="button" href="/export/sources.csv">Bronnen CSV</a><a class="button" href="/export/artifacts.json">ELF-artifacts JSON</a><a class="button" href="/export/package-scans.json">Pakketanalyse JSON</a><a class="button" href="/export/deep-elf.csv">Deep ELF CSV</a></div></div></div>
@@ -86,6 +86,18 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <h3>Eigen firmware importeren</h3><p>Kopieer een firmwarebestand naar <code>/mnt/blackpool/openlinkplay/imports/</code>. De volgende indexronde ziet het automatisch. ZIP, tar, xz, gzip, zstd, CPIO/SWUpdate en leesbare UBI/UBIFS worden statisch onderzocht. RAR, Android sparse, ext en versleutelde/onbekende delen blijven zichtbaar als niet gedecodeerd. Hardware-PDF’s, foto’s en catalogusmetadata worden gearchiveerd, niet uitgevoerd.</p>
 <div class="toolbar"><button id="importRefresh">Vernieuw imports</button></div><div class="tablewrap" id="importTable"></div>
 </section>
+<section id="monitor" class="panel hidden">
+<div class="mini"><h2>OTA-monitor · 192.168.1.130–137</h2><div class="toolbar"><button id="monitorRefresh">Vernieuwen</button><a class="button" href="/export/ota-monitor.json">Export JSON</a></div></div>
+<p class="small" id="monitorState">Wachten op monitor.</p>
+<div class="tablewrap" id="monitorDevices"></div>
+<h3>Wijzigingen in firmware en project</h3><div class="tablewrap" id="monitorChanges"></div>
+<h3>Waargenomen update-/clouddomeinen</h3><p class="small">Bron: door jou aangeleverde OpenWrt-capture; een domein is geen bewijs van een firmwaredownload.</p>
+<div class="tablewrap" id="monitorHosts"></div>
+<h3>Verkeer per uur</h3><p class="small">IP-bytes van de geselecteerde poorten; alle geregistreerde stromen, niet alleen OTA. Laatste 48 uur maximaal.</p><div class="tablewrap" id="monitorTraffic"></div>
+<h3>OpenWrt-verkeer aansluiten</h3><p class="small">Voer het commando uit op Tower. De service verwerkt Ethernet/IPv4-PCAP als stream en onthoudt alleen domein- en verkeerstotalen. Geen raw-payloadopslag. Ctrl+C stopt de capture; statuspolling blijft draaien. Gebruik de reconnect-loop in de README voor permanent gebruik.</p>
+<div class="toolbar"><button id="monitorCaptureCopy">Kopieer capturecommando</button><button id="monitorProbeCopy">Kopieer archieftestcommando</button></div><pre id="monitorCommand"></pre><p class="small" id="monitorMessage"></p>
+<h3>Firmware-archieven en OTA-servers</h3><p class="small">Expliciete, gedocumenteerde endpoints. Voer de archieftest uit; die doet één publieke GET/HEAD per bron, zonder credentials, redirects, ID-gissingen of recursieve download.</p><div class="tablewrap" id="monitorSources"></div>
+</section>
 </main>
 <dialog id="detail"><div class="mini"><h2 id="detailTitle"></h2><button id="close">Sluiten</button></div><div id="detailBody"></div></dialog>
 <script>
@@ -102,7 +114,7 @@ function table(container,headers,items,render,click){
 }
 const tag=x=>node('span',x||'—','tag '+(['partial','unsupported','error'].includes(x)?'warn':x==='queued'?'dim':''));
 let active='overview',offset=0,total=0,reqId=0,totalRef=0;
-function tab(name){active=name;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));['overview','firmware','wmrm','compare','components','ota'].forEach(id=>$(id).classList.toggle('hidden',id!==name));if(name==='firmware')loadImages();if(name==='wmrm')loadGroups();if(name==='compare')loadComponents(true);if(name==='components')loadComponents();if(name==='ota')loadOta()}
+function tab(name){active=name;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));['overview','firmware','wmrm','compare','components','ota','monitor'].forEach(id=>$(id).classList.toggle('hidden',id!==name));if(name==='firmware')loadImages();if(name==='wmrm')loadGroups();if(name==='compare')loadComponents(true);if(name==='components')loadComponents();if(name==='ota')loadOta();if(name==='monitor')loadMonitor()}
 document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>tab(b.dataset.tab)));
 async function stats(){
  try{
@@ -189,7 +201,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.2 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.3 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
@@ -217,6 +229,40 @@ $('otaMirrorCopy').onclick=()=>copyOta('download','quasar',true);
 $('importRefresh').onclick=loadOta;
 $('close').onclick=()=>$('detail').close();$('prev').onclick=()=>{offset=Math.max(0,offset-50);loadImages()};$('next').onclick=()=>{offset+=50;loadImages()};$('refresh').onclick=loadImages;
 let timer;for(const id of ['query','state','version'])$(id).addEventListener(id==='query'?'input':'change',()=>{clearTimeout(timer);timer=setTimeout(()=>{offset=0;loadImages()},220)});
-stats();setInterval(()=>{stats();if(active==='firmware')loadImages();if(active==='wmrm')loadGroups()},10000);
+
+const captureCommand = [
+ 'ROUTER=$(ip -4 route show default | awk \'NR==1 {print $3}\')',
+ 'ssh -T root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - \'(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)\'" | docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe'
+].join('\n');
+const probeCommand='docker exec openlinkplay-lab-monitor python /app/ota_monitor.py probe-sources';
+function stamp(v){if(v===null||v===undefined||v==='')return '—';const t=new Date(Number(v)*1000);return Number.isNaN(t.valueOf())?'—':t.toLocaleString('nl-NL')}
+function showMonitorCommand(command){set('monitorCommand',command);set('monitorMessage','Voer uit op Tower.')}
+async function copyMonitor(command){showMonitorCommand(command);try{await navigator.clipboard.writeText(command);set('monitorMessage','Gekopieerd.')}catch(e){set('monitorMessage','Selecteer en kopieer het commando.')}} 
+$('monitorCaptureCopy').onclick=()=>copyMonitor(captureCommand);$('monitorProbeCopy').onclick=()=>copyMonitor(probeCommand);
+$('monitorRefresh').onclick=loadMonitor;
+showMonitorCommand(captureCommand);
+async function loadMonitor(){
+ try{
+  const d=await api('/api/ota-monitor'),byip=Object.fromEntries(d.devices.map(r=>[r.ip,r])),scope=d.scope.map(ip=>byip[ip]||{ip,status:'niet gecontroleerd',data:{}}),meta=d.meta||{},p=Object.fromEntries(d.probes.map(r=>[r.id,r]));
+  const stale=meta.poll_last&&Date.now()/1000-Number(meta.poll_last)>d.poll_interval+120;
+  set('monitorState',scope.filter(x=>x.status==='online').length+' / '+scope.length+' laatste poll online · '+(stale?'Polling verouderd · ':'')+'Laatste poll: '+stamp(meta.poll_last)+' · Laatste capture-invoer: '+stamp(meta.ingest_last)+' · Laatste waargenomen pakket: '+stamp(meta.capture_last));
+  table($('monitorDevices'),['IP / apparaat','Status / laatst gezien','Project / build','Hardware','Firmware / release','WMRM / cap','OTA / UART'],scope,r=>[
+   r.ip+' · '+(r.data.DeviceName||'—'),r.status+' · '+stamp(r.last_seen),
+   [r.data.project,r.data.priv_prj,r.data.project_build_name,r.data.branch].filter(Boolean).join(' / '),
+   r.data.hardware,[r.data.firmware,r.data.Release].filter(Boolean).join(' / '),
+   (r.data.wmrm_version||'—')+(r.data.wmrm_sub_ver?'.'+r.data.wmrm_sub_ver:'')+' · '+(r.data.wmrm_capability||'—'),
+   [r.data.ota_api_ver?'API '+r.data.ota_api_ver:null,r.data.ota_firmware?'Update '+r.data.ota_firmware:null,r.data.ota_status_code!=null?'Status '+r.data.ota_status_code:null,r.data.update_server,r.data.uart_pass_port!=null?'UART '+r.data.uart_pass_port:null].filter(Boolean).join(' · ')
+  ],r=>{const b=openDetail('Apparaat / '+r.ip);paragraph(b,'Laatste bereikbaarheid',stamp(r.last_seen));b.append(node('pre',JSON.stringify(r.data,null,2)))});
+  table($('monitorChanges'),['Tijd','IP','Veld','Vorige','Nieuw'],d.changes,x=>[stamp(x.time),x.ip,x.field,x.old,x.new]);
+  table($('monitorHosts'),['IP','Host','Bewijs','Aantal','Laatste uur','Classificatie'],d.hosts,x=>[x.ip,x.host,x.method,num(x.count),stamp(x.last_hour),x.classification]);
+  table($('monitorTraffic'),['Uur','IP','Richting','Pakketten','IP MiB'],d.traffic,x=>[stamp(x.hour),x.ip,x.direction,num(x.packets),(x.bytes/1048576).toFixed(2)]);
+  table($('monitorSources'),['Server / endpoint','Eerder bewijs','Laatste test','Resultaat'],d.archives,x=>{
+   const r=p[x.id],box=node('div');box.append(node('div',x.name),node('div',x.url,'small mono'),externalLink(x.source,'Bron'));
+   return [box,x.prior,r?stamp(r.time):'Nog niet getest',r?[r.http_status?'HTTP '+r.http_status:null,r.format,r.entries!=null?r.entries+' vermeldingen':null,r.truncated?'1e pagina; meer beschikbaar':null,r.requires_ids?'IDs vereist':null,r.size!=null?num(r.size)+' bytes':null,r.error].filter(Boolean).join(' · '):'—'];
+  },x=>{const b=openDetail(x.name);paragraph(b,'Endpoint',x.url);b.append(node('pre',JSON.stringify(p[x.id]||{status:'Nog niet getest'},null,2)))});
+ }catch(e){set('monitorState',e.message)}
+}
+
+stats();setInterval(()=>{stats();if(active==='firmware')loadImages();if(active==='wmrm')loadGroups();if(active==='monitor')loadMonitor()},10000);
 </script>
 </body></html>

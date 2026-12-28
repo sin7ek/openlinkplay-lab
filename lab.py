@@ -19,6 +19,8 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, parse_qs, unquote
 import zlib
 from ota import SOURCES, target_name
+from ota_monitor import report as ota_report
+from ota_sources import ARCHIVES
 from package_scan import Scan, format_of, MAX_INPUT
 
 ARCHIVE = Path(os.environ.get("LAB_ARCHIVE", "/archive"))
@@ -557,6 +559,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path=="/":
             return self.send(Path(__file__).with_name("index.html").read_bytes(),"text/html; charset=utf-8")
         if u.path=="/api/ota-sources": return self.js(SOURCES)
+        if u.path in ("/api/ota-monitor","/export/ota-monitor.json"):
+            try:
+                result=ota_report()
+                result["archives"]=ARCHIVES
+                if u.path.startswith("/export/"):
+                    return self.send(json.dumps(result,ensure_ascii=True).encode(),filename="ota-monitor.json")
+                return self.js(result)
+            except (sqlite3.Error,OSError):
+                return self.js({"error":"Monitor database not ready; check monitor logs."},503)
         try:
             with connect() as c:
                 if u.path=="/api/stats": return self.js(stats(c))
