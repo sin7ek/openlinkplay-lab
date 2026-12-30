@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.5
+# OpenLinkplay Lab v0.3.6
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,101 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.5 .
+docker build -t openlinkplay-lab:0.3.6 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.5` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.6` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.6 — OTA Burst Capture en URL-kandidaten
+
+Bestaande 0.3.5-stack: **Re-pull image and redeploy** bij `:latest`, geen
+compose- of watchdogwijziging. De monitor-DB krijgt alleen extra tabellen;
+de offline firmware-analyser blijft op versie 5. De monitor bewaart standaard
+metadata, geen raw PCAP. Nieuw is een expliciet ingeschakeld opnamevenster.
+
+### Voor een firmware-update van een eigen apparaat
+
+1. Stop muziekweergave op het te onderzoeken apparaat. Controleer de bestaande
+   watchdog en de groene capture-status in het tabblad OTA-monitor.
+2. Kies één IP en een duur van maximaal 30 minuten. Op Tower:
+
+```bash
+docker exec openlinkplay-lab-monitor python /app/ota_monitor.py capture-check &&
+docker exec openlinkplay-lab-monitor python /app/ota_capture.py arm 192.168.1.131 --minutes 30
+```
+
+3. Wacht tot **Opname gereed** in OTA-monitor verschijnt (normaal binnen
+   15 seconden na arm zolang de observer leeft). Controleer de router-snaplen
+   en afgekapte pakketten. Start pas dan de officiële update via WiiM Home.
+   Het geselecteerde apparaat krijgt daarnaast ongeveer elke 20 seconden
+   dezelfde read-only API-controle; reguliere polling van alle acht blijft
+   actief. De monitor start zelf nooit een update.
+4. Wanneer de update klaar is, stop de opname. Ook zonder stop stopt de
+   opslag uiterlijk bij het aflopen van de tijd, 256 MiB of 1 miljoen
+   pakketten. De totale gereserveerde PCAP-opslag is 1 GiB.
+
+```bash
+docker exec openlinkplay-lab-monitor python /app/ota_capture.py stop
+docker exec openlinkplay-lab-monitor python /app/ota_capture.py status
+```
+
+Het venster slaat uitsluitend pakketten van de geselecteerde IP op,
+**vanaf** herkenning van een expliciete HTTP Host of TLS SNI op een
+OTA-/release-host, S3-opslaghost of CloudFront-CDN. Het benoemt mogelijke
+CDN-transfers apart: dat kunnen ook gewone streams zijn. Niet-herkende,
+eerder verstuurde, afgekapte of door router-offload gemiste pakketten kunnen
+ontbreken. De beperkte TCP-prefixparser kan in-order gesplitste HTTP-headers
+en TLS ClientHello's samenvoegen, maar doet geen volledige TCP-reassembly,
+TLS-decryptie, ECH/QUIC/IPv6-analyse of payloadreconstructie. De bestaande
+routercapture bepaalt de werkelijk geleverde snaplen. De teller 'afgekapt'
+maakt oorspronkelijke versus opgenomen pakketlengte zichtbaar; het PCAP
+behoudt microseconde-timestamps en wire lengths (nanoseconde-input wordt
+naar microseconden afgerond).
+
+PCAP wordt lokaal opgeslagen in
+`/mnt/user/appdata/openlinkplay-lab/database/ota-captures/<id>.pcap`
+(mode 0600, directory 0700, container user 99). **Behandel deze bestanden
+als privé**: ze kunnen onversleutelde headers of andere lokale informatie
+bevatten en de appdata-back-up kan ze meenemen. Ze worden niet aangeboden in
+de webinterface of JSON-export. Bestanden worden niet automatisch verwijderd.
+Na stop/expiry en bevestiging door de observer (maximaal ongeveer 15 seconden later) kan een afgeronde opname
+expliciet worden verwijderd met
+`docker exec openlinkplay-lab-monitor python /app/ota_capture.py purge <id>`.
+Bewaar eerst een lokale kopie als je die nog nodig hebt.
+
+### Downloadbare leads en systeemlogs
+
+URL-kandidaten komen uit herkenbare plaintext HTTP GET-headers, expliciete
+URL-velden in bestaande read-only OTA-info of uit lokaal gedecodeerde logs.
+Alleen file-achtige URL's op herkende OTA/CDN-hosts, zonder query, fragment,
+credentials of herkenbare geheime padsegmenten, worden geregistreerd. Geen
+bewijs dat een kandidaat publiek is, of dat de betreffende response firmware
+is. Lever een eigen gedecodeerde log (maximaal 16 MiB) via stdin aan:
+
+```bash
+docker exec -i openlinkplay-lab-monitor python /app/ota_capture.py scan-log 192.168.1.131 < /pad/naar/syslog-decoded.txt
+```
+
+Het logbestand wordt niet bewaard; alleen geaccepteerde URL's blijven in de
+DB. We slaan geen complete logregels op. Inspecteer de kandidaten voor je
+een export met iemand deelt. Ook signed URL's met querystrings worden
+bewust niet gereplayed. Gebruik **Kopieer download** bij een gecontroleerde
+kandidaat. Dat start niets vanuit de webinterface, maar geeft een apart
+Docker-commando met read-only DB, writable imports, een harde limiet van
+768 MiB per bestand, TLS-verificatie en DNS naar een vastgepind publiek IP.
+Geen redirects, retries bij een fout of toegangstokens. HTTP vereist
+expliciet `--allow-http` omdat het niet is geauthenticeerd. Een geslaagde
+download met herkenbare package-signature wordt atomair in imports gezet
+met SHA-256 en herkomstreceipt; de worker analyseert die in de volgende
+indexronde. Dit is geen fabrikant-signatuurverificatie en de worker flasht
+niets. Er is geen garantie dat een moderne OTA via HTTPS een bruikbare
+bestands-URL prijsgeeft.
+
+De OTA-tijdlijn toont ook eerste herkende OTA/CDN-verbindingen, een
+10 MiB-drempel per verbinding, firmware/statuswijzigingen en bestaande
+uuraggregaten. Records geven observatietijden, geen exacte installatietijden.
+De vaste source-probe bevat ook de publiek genoemde Rakoit
+`third/Fosi_Audio_T10/product.xml`-manifest-URL (beschikbaarheid onbekend).
 
 ## Nieuw in 0.3.5 — Audio Pro MkII via pywiim
 
@@ -134,7 +225,7 @@ controleert een observer-heartbeat die elke 15 seconden ook zonder pakketten
 wordt bijgewerkt. Een stille verbinding is dus geen fout. Bij ontbrekende
 heartbeat na de opstartgrace, herstart of verbroken pipe worden beide
 processen gestopt en opnieuw gestart. Standaard wordt bovendien elke zes uur
-een nieuwe capture geopend. De monitor bewaart alleen metadata:
+een nieuwe capture geopend. Zonder ingeschakeld opnamevenster bewaart de monitor metadata:
 
 - Status: actief, stil, gestopt, verouderd, of niet gestart. Offline PCAP-import
   werkt nog via `observe` zonder `--live` en verandert de live-heartbeat niet.
@@ -200,12 +291,13 @@ docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe < cap
 Metadata: UDP-DNS-vragen, complete (niet gefragmenteerde) TCP TLS
 ClientHello-SNI, duidelijke HTTP Host-header, geselecteerde poorttotalen
 per apparaat per uur. Alleen vaste vendor/cloud-domeinsuffixen worden
-geïndexeerd; opaque identifiers worden waar mogelijk gemaskeerd. Geen
-HTTP-paden, query's, TLS-decryptie, MAC/UUID, credentials of raw PCAP in de DB.
+geïndexeerd; opaque identifiers worden waar mogelijk gemaskeerd. Sinds 0.3.6 worden uitsluitend gefilterde firmware-URL-kandidaten opgeslagen; geen
+query's, TLS-decryptie, MAC/UUID of volledige headers in de DB. Raw PCAP alleen
+in expliciete begrensde opnamevensters buiten de SQLite-bestanden.
 Verkeer / domeinen worden 90 dagen bewaard; de hostlijst is begrensd op
 50.000 uurverwijzingen en de wijzigingshistorie op 10.000 regels. Een domein
 of grote hoeveelheid verkeer is op zichzelf geen OTA-bewijs. Geen IPv6,
-QUIC-SNI, TCP-reassembly, encrypted DNS, ECH of hardware-offload-bypass.
+QUIC-SNI, volledige TCP-reassembly, encrypted DNS, ECH of hardware-offload-bypass.
 Live monitoring moet nog op de doelrouter getest worden. Een bestaande
 Ethernet-PCAP kan éénmalig via dezelfde `observe`-stdin worden ingevoerd;
 herhaalde invoer telt dezelfde pakketten opnieuw mee. Geen automatische

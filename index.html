@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.5</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.6</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -91,13 +91,22 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <p class="small" id="monitorState">Wachten op monitor.</p>
 <p id="monitorHealth" role="status"></p>
 <div class="tablewrap" id="monitorDevices"></div>
+<h3>OTA Burst Capture</h3>
+<p>Neem tijdelijk pakketten op van één eigen apparaat bij herkende OTA-/CDN-verbindingen. Standaard blijft de monitor metadata-only. Maximaal 30 minuten, 256 MiB per opname en 1 GiB totaal. Wacht tot de observer de opname bevestigt vóór je de update start. HTTPS blijft versleuteld; een opname kan onvolledig zijn.</p>
+<div class="toolbar"><select id="burstIP" aria-label="Apparaat voor opname"></select><select id="burstDuration" aria-label="Opnameduur"><option value="10">10 minuten</option><option value="20">20 minuten</option><option value="30" selected>30 minuten</option></select><button id="burstArm">Kopieer startcommando</button><button id="burstStop">Kopieer stopcommando</button><button id="burstLog">Scan eigen systeemlog</button></div>
+<pre id="burstCommand"></pre><p class="small" id="burstMessage" role="status"></p>
+<p class="small" id="burstSnap"></p><div class="tablewrap" id="burstWindows"></div>
+<h3>Firmware-URL-kandidaten</h3><p class="small">Uit complete plaintext HTTP GET-headers, read-only OTA-informatie of door jou aangeleverde gedecodeerde logs. Geen querystrings, tokens of authenticatie. Een kandidaat is niet per se publiek beschikbaar. Download alleen na controle; de worker analyseert een geslaagde import automatisch. HTTP vereist expliciete toestemming.</p>
+<div class="tablewrap" id="burstURLs"></div>
+<h3>OTA-tijdlijn</h3><p class="small">Herkenbare verbindingen, 10 MiB-flowdrempel, firmware-/OTA-statuswijzigingen, URL's en opnamevensters. Polling en uuraggregaten zijn geen exacte installatietijden.</p><div class="tablewrap" id="burstTimeline"></div>
 <h3>Wijzigingen in firmware en project</h3><div class="tablewrap" id="monitorChanges"></div>
 <h3>Waargenomen update-/clouddomeinen</h3><p class="small">Bron: door jou aangeleverde OpenWrt-capture; een domein is geen bewijs van een firmwaredownload.</p>
 <div class="tablewrap" id="monitorHosts"></div>
 <h3>Mogelijke OTA-transfers</h3><p class="small">Minimaal 10 MiB inkomende IP-bytes per uur op een herkende OTA-host. Indicatie, geen bevestigde firmwaredownload.</p><div class="tablewrap" id="monitorTransfers"></div>
+<h3>Grote CDN-overdrachten</h3><p class="small">Mogelijke firmware of gewone streaming; niet bevestigd.</p><div class="tablewrap" id="monitorCDN"></div>
 <h3>Verkeer per herkende server</h3><p class="small">Alleen TCP-verbindingen met waargenomen TLS SNI of HTTP Host; DNS alleen telt niet mee. Laatste 48 uur; eerdere pakketten en onbekende hosts blijven buiten deze tabel.</p><div class="tablewrap" id="monitorServerTraffic"></div>
 <h3>Verkeer per uur</h3><p class="small">IP-bytes van de geselecteerde poorten; alle geregistreerde stromen, niet alleen OTA. Laatste 48 uur maximaal.</p><div class="tablewrap" id="monitorTraffic"></div>
-<h3>OpenWrt-verkeer aansluiten</h3><p class="small">Installeer de watchdog op Tower met de bestaande, beperkte SSH-sleutel. Stop eerst het oude User Scripts-script. De nieuwe watchdog herstelt beide processen na een containerrestart, zonder raw-payloadopslag of Docker-socketmount. Start hem één keer als achtergrondscript in Unraid.</p>
+<h3>OpenWrt-verkeer aansluiten</h3><p class="small">Installeer de watchdog op Tower met de bestaande, beperkte SSH-sleutel. Stop eerst het oude User Scripts-script. De nieuwe watchdog herstelt beide processen na een containerrestart, zonder Docker-socketmount; raw PCAP alleen bij expliciet ingeschakelde opname. Start hem één keer als achtergrondscript in Unraid.</p>
 <div class="toolbar"><button id="monitorCaptureCopy">Kopieer watchdoginstallatie</button><button id="monitorProbeCopy">Kopieer archieftestcommando</button></div><pre id="monitorCommand"></pre><p class="small" id="monitorMessage"></p>
 <h3>Automatisch ontdekte OTA-hosts</h3><p class="small">Uit de waargenomen vendor-hosts, automatisch geregistreerd met apparaat-IP en bewijssoort. Nieuwe leads zijn geen bewezen downloads en worden niet automatisch online bevraagd.</p><div class="tablewrap" id="monitorDiscovered"></div>
 <h3>Firmware-archieven en OTA-servers</h3><p class="small">Expliciete, gedocumenteerde endpoints. Voer de archieftest uit; die doet één publieke GET/HEAD per bron, zonder credentials, redirects, ID-gissingen of recursieve download.</p><div class="tablewrap" id="monitorSources"></div>
@@ -205,7 +214,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.5 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.6 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
@@ -241,6 +250,20 @@ const captureCommand = [
  'bash /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh'
 ].join('\n');
 const probeCommand='docker exec openlinkplay-lab-monitor python /app/ota_monitor.py probe-sources';
+const burstBase='docker exec openlinkplay-lab-monitor python /app/ota_capture.py';
+let burstScopeReady=false;
+function captureCommandText(command){set('burstCommand',command);set('burstMessage','Voer uit op Tower.')}
+async function copyBurst(command){captureCommandText(command);try{await navigator.clipboard.writeText(command);set('burstMessage','Gekopieerd.')}catch(e){set('burstMessage','Selecteer en kopieer het commando.')}}
+$('burstArm').onclick=()=>copyBurst(burstBase+' arm '+$('burstIP').value+' --minutes '+$('burstDuration').value);
+$('burstStop').onclick=()=>copyBurst(burstBase+' stop');
+$('burstLog').onclick=()=>copyBurst('docker exec -i openlinkplay-lab-monitor python /app/ota_capture.py scan-log '+$('burstIP').value+' < /pad/naar/gedecodeerd-syslog.txt');
+function candidateCommand(x){
+ const base='install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/user/appdata/openlinkplay-lab/database:/db:ro -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.6 python /app/ota_capture.py download '+x.id;
+ return x.url.startsWith('http:')?'# HTTP zonder transportauthenticatie; controleer de bron.\n'+base+' --allow-http':base;
+}
+function actionButton(label,action){const b=node('button',label);b.onclick=action;return b}
+captureCommandText(burstBase+' status');
+
 function stamp(v){if(v===null||v===undefined||v==='')return '—';const t=new Date(Number(v)*1000);return Number.isNaN(t.valueOf())?'—':t.toLocaleString('nl-NL')}
 function showMonitorCommand(command){set('monitorCommand',command);set('monitorMessage','Voer uit op Tower.')}
 async function copyMonitor(command){showMonitorCommand(command);try{await navigator.clipboard.writeText(command);set('monitorMessage','Gekopieerd.')}catch(e){set('monitorMessage','Selecteer en kopieer het commando.')}} 
@@ -262,6 +285,21 @@ async function loadMonitor(){
    [r.data.ota_api_ver?'API '+r.data.ota_api_ver:null,r.data.ota_firmware?'Update '+r.data.ota_firmware:null,r.data.ota_status_code!=null?'Status '+r.data.ota_status_code:null,r.data.update_server,r.data.uart_pass_port!=null?'UART '+r.data.uart_pass_port:null].filter(Boolean).join(' · '),
    [r.data.api_backend?'Laatste succes: '+r.data.api_backend:null,...(r.data.api_attempts||[]).map(a=>(a.backend?a.backend+' ':'')+a.port+': '+a.result)].filter(Boolean).join(' · ')
   ],r=>{const b=openDetail('Apparaat / '+r.ip);paragraph(b,'Laatste bereikbaarheid',stamp(r.last_seen));b.append(node('pre',JSON.stringify(r.data,null,2)))});
+  if(!burstScopeReady){
+    for(const r of scope){const o=node('option',r.ip+' · '+(r.data.DeviceName||'—'));o.value=r.ip;$('burstIP').append(o)}
+    if(scope.some(r=>r.ip==='192.168.1.131'))$('burstIP').value='192.168.1.131';
+    burstScopeReady=true;
+  }
+  set('burstSnap','Router snaplen: '+(meta.observer_snaplen||'onbekend')+' bytes. Extra poll: '+stamp(meta.burst_poll_last)+' · PCAP lokaal: /mnt/user/appdata/openlinkplay-lab/database/ota-captures/ (privé, niet in JSON-export).');
+  table($('burstWindows'),['IP','Status','Start / einde','PCAP','Pakketten / afgekapt','Actie'],d.capture_windows||[],x=>[
+    x.ip,x.state==='armed'?(x.observer_ready?'Opname gereed':'Wacht op observer'):x.state,stamp(x.created)+' → '+stamp(x.expires),
+    (x.bytes/1048576).toFixed(2)+' MiB · '+(x.file_present?x.id+'.pcap':'nog geen bestand'),num(x.packets)+' / '+num(x.truncated),
+    x.state!=='armed'&&x.file_present?actionButton('Bestandspad / opruimen',()=>copyBurst('# Bewaar of verwijder alleen deze afgeronde opname.\nls -lh /mnt/user/appdata/openlinkplay-lab/database/ota-captures/'+x.id+'.pcap\n# Optioneel verwijderen: '+burstBase+' purge '+x.id)):'—']);
+  table($('burstURLs'),['IP','Bestands-URL','Bewijs','Laatst gezien','Actie'],d.url_candidates||[],x=>[
+    x.ip,node('span',x.url,'mono'),x.evidence,stamp(x.last_seen),
+    actionButton('Kopieer download',()=>copyBurst(candidateCommand(x)))]);
+  table($('burstTimeline'),['Tijd','IP','Gebeurtenis','Details'],d.timeline||[],x=>[stamp(x.time),x.ip,x.event,x.detail]);
+  table($('monitorCDN'),['Uur','IP','CDN','Inkomend MiB'],d.cdn_transfers||[],x=>[stamp(x.hour),x.ip,x.host,(x.bytes/1048576).toFixed(2)]);
   table($('monitorChanges'),['Tijd','IP','Veld','Vorige','Nieuw'],d.changes,x=>[stamp(x.time),x.ip,x.field,x.old,x.new]);
   table($('monitorHosts'),['IP','Host','Bewijs','Aantal','Laatste uur','Classificatie'],d.hosts,x=>[x.ip,x.host,x.method,num(x.count),stamp(x.last_hour),x.classification]);
   table($('monitorTransfers'),['Uur','IP','OTA-host','Inkomend MiB','Pakketten'],d.transfer_candidates||[],x=>[stamp(x.hour),x.ip,x.host,(x.bytes/1048576).toFixed(2),num(x.packets)]);

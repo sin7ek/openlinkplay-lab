@@ -20,6 +20,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 import zlib
 from ota import SOURCES, target_name
 from ota_monitor import report as ota_report
+from ota_capture import safe_url as safe_ota_url, IPS as OTA_IPS
 from ota_sources import ARCHIVES
 from package_scan import Scan, format_of, MAX_INPUT
 
@@ -214,6 +215,10 @@ def inventory(c):
                     parsed = urlparse(candidate)
                     if parsed.scheme == "https" and not parsed.query and not parsed.fragment and not parsed.username:
                         url = candidate[:2048]
+                    if meta.get("source")=="observed OTA file URL" and meta.get("evidence") in ("http-get","owner-log","device-ota-info") and candidate and safe_ota_url(candidate)==candidate:
+                        url=candidate
+                        ip=meta.get("device_ip")
+                        product="Observed OTA"+(" · "+ip if ip in OTA_IPS else "")
                     item=next((x for x in SOURCES if x.get("id")==meta.get("id") and x["url"]==url and target_name(x)==p.name),None)
                     if item and (not item.get("sha256") or item["sha256"]==digest):
                         if not doc: family=item.get("platform") or family

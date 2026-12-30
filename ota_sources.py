@@ -28,6 +28,7 @@ ARCHIVES=[
  source("legacy-awsota","awsota legacy","https://awsota.linkplay.com/wifi_audio_image/products.xml","catalog","DNS failed previously; some old manifest keys already in S3",LEGACY),
  source("legacy-silence-v2","silenceota legacy v2","http://silenceota.linkplay.com/wifi_audio_image_v2/products.xml","catalog","Old DNS failed; production v2 already mirrored in S3",LEGACY),
  source("rakoit-legacy","Rakoit legacy manifest","http://ota.rakoit.com/release/RP0011_WB60/product.xml","catalog","Published manifest URL; other Rakoit project paths gave 404",LEGACY),
+ source("rakoit-third-fosi","Rakoit third-party Fosi T10 manifest","http://ota.rakoit.com/third/Fosi_Audio_T10/product.xml","catalog","Published 2023 third-party manifest; availability unknown","https://forum.arylic.com/t/question-about-non-arylic-product/617?page=4"),
  source("uyesee-legacy","Uyesee manifest","http://ota.uyesee.com/wifi_audio_image/NDGb8Hj8vnGLgieVhMiU2Z/product.xml","catalog","Owner-observed old manifest; DNS failed","https://otasilence.s3.amazonaws.com/wifi_audio_image/products.xml"),
  source("rlsd-root","Linkplay release CDN","https://rlsd.linkplay.co/","endpoint","Exact 2021 Audio Pro package published; root listing unknown",EE),
  source("rlsd-audiopro","Audio Pro release file (2021)","https://rlsd.linkplay.co/fw/stable-wiimu-4.2/a28audiopro/20210308-171244-4.2.9408-r73DBhfQzk/release/a28audiopro_uImage_4.2.9408-20210308-171244.zip","file","Public exact package; import status in OTA & imports",EE,"HEAD"),
@@ -78,7 +79,7 @@ def classify(body):
 
 def probe(item):
     if item not in ARCHIVES:raise ValueError("Only fixed documented sources")
-    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.5","Accept-Encoding":"identity"})
+    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.6","Accept-Encoding":"identity"})
     result={"id":item["id"],"method":item["method"],"url":item["url"]}
     try:
         with opener().open(req,timeout=10) as r:

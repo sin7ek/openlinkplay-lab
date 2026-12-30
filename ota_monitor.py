@@ -1,10 +1,12 @@
 """Read-only local OTA inventory and passive classic Ethernet PCAP metadata.
 
-No firmware install, arbitrary HTTP command, TLS interception or raw capture storage.
+No firmware install, arbitrary HTTP command or TLS interception. Raw PCAP only in
+explicitly armed, time/size-bounded windows; default is metadata only.
 The observer consumes an owner-supplied router stream, not the Docker bridge.
 """
 import argparse
 import concurrent.futures
+from contextlib import closing
 import ipaddress
 import json
 import os
@@ -24,6 +26,7 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler, HTTPSHandler, Request
 from ota import NoRedirect
 import ota_pywiim
+import ota_capture
 
 DB = Path(os.environ.get("LAB_OTA_DB", "/db/ota-monitor.sqlite"))
 IPS = tuple("192.168.1." + str(i) for i in range(130, 138))
@@ -70,7 +73,7 @@ def connect(write=True):
         c = sqlite3.connect(DB, timeout=15)
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        c.executescript(SCHEMA)
+        c.executescript(SCHEMA + ota_capture.SCHEMA)
     else:
         c = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     c.row_factory = sqlite3.Row
@@ -158,6 +161,7 @@ def poll_device(ip):
                     if type(reply) in (str,int) and re.fullmatch(r"[0-9]{1,4}",str(reply)):
                         data["ota_status_code"]=str(reply)
                 elif isinstance(reply,dict):
+                    result["url_candidates"]=ota_capture.device_urls(reply)
                     data["ota_firmware"]=clean(reply.get("fwVersion"))
                     data["ota_schema_version"]=clean(reply.get("version"))
                     images=reply.get("imgList")
@@ -199,9 +203,10 @@ def store_device(c, row, stamp):
     old=c.execute("SELECT * FROM devices WHERE ip=?",(ip,)).fetchone()
     data=row["data"]
     if row["status"]=="online":
+        for url in row.get("url_candidates",[]):ota_capture.remember(c,ip,url,"device-ota-info",stamp)
         previous=json.loads(old["data"]) if old else {}
         for field in ("firmware","project","priv_prj","project_build_name","wmrm_version",
-                      "wmrm_sub_ver","wmrm_capability","ota_firmware","update_server","uart_pass_port","FW_Release_version","mcu_ver"):
+                      "wmrm_sub_ver","wmrm_capability","ota_firmware","update_server","uart_pass_port","FW_Release_version","mcu_ver","ota_status_code","VersionUpdate","NewVer"):
             new=data.get(field)
             if new is not None and new!=previous.get(field):
                 c.execute("INSERT INTO changes(time,ip,field,old,new) VALUES (?,?,?,?,?)",
@@ -223,18 +228,34 @@ def prune(c, now):
     # Bound evidence and device-change history even under unexpected noisy traffic.
     c.execute("DELETE FROM hosts WHERE rowid IN (SELECT rowid FROM hosts ORDER BY hour DESC,rowid DESC LIMIT -1 OFFSET 50000)")
     c.execute("DELETE FROM changes WHERE id IN (SELECT id FROM changes ORDER BY id DESC LIMIT -1 OFFSET 10000)")
+    c.execute("DELETE FROM ota_events WHERE id IN (SELECT id FROM ota_events ORDER BY id DESC LIMIT -1 OFFSET 5000)")
+    c.execute("DELETE FROM ota_events WHERE time<?",(now-RETENTION,))
+    c.execute("DELETE FROM ota_urls WHERE last_seen<?",(now-RETENTION,))
 
 def monitor(once=False):
+    next_regular=0;next_burst=0;last_arm=None
     while True:
-        stamp=int(time.time())
+        stamp=int(time.time());now=time.monotonic()
+        regular=now>=next_regular
+        if regular:
+            targets=IPS
+        else:
+            with closing(connect(False)) as c:
+                arm=c.execute("SELECT id,ip FROM ota_bursts WHERE state='armed' AND expires>? ORDER BY created DESC LIMIT 1",(stamp,)).fetchone()
+            if arm and (arm["id"]!=last_arm or now>=next_burst):
+                targets=(arm["ip"],);last_arm=arm["id"];next_burst=now+20
+            else:
+                time.sleep(3);continue
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            result=list(pool.map(poll_device,IPS))
+            result=list(pool.map(poll_device,targets))
         with connect() as c:
-            for row in result: store_device(c,row,stamp)
-            meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed");prune(c,stamp)
-        print(f"OTA poll: {sum(x['status']=='online' for x in result)}/{len(IPS)} reachable",flush=True)
+            for row in result:store_device(c,row,stamp)
+            if regular:
+                meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed")
+                prune(c,stamp);next_regular=time.monotonic()+INTERVAL
+            else:meta(c,"burst_poll_last",stamp)
+        print(f"OTA {'poll' if regular else 'burst poll'}: {sum(x['status']=='online' for x in result)}/{len(targets)} reachable",flush=True)
         if once:return
-        time.sleep(INTERVAL)
 
 def dns_names(data):
     if len(data)<12:return []
@@ -308,7 +329,7 @@ def frame_info(frame):
     sport,dport=struct.unpack_from("!HH",data)
     if not ({sport,dport}&PORTS):return None
     if 53 not in (sport,dport) and ipaddress.IPv4Address(other).is_private:return None
-    names=[]
+    names=[];candidate=None;prefix=None
     if direction=="out":
         if proto==17 and dport==53:
             names=[(h,"dns") for h in dns_names(data[8:])]
@@ -316,23 +337,69 @@ def frame_info(frame):
             offset=(data[12]>>4)*4
             if 20<=offset<=len(data):
                 payload=data[offset:]
+                if payload and dport in (80,8020,443,4443):prefix=(int.from_bytes(data[4:8],"big"),payload,dport)
                 if dport in (443,4443): names=[(h,"tls-sni") for h in tls_names(payload)]
-                elif dport in (80,8020) and payload.startswith((b"GET ",b"HEAD ",b"POST ")):
-                    # Do not keep paths, query strings, cookies, headers or credentials.
+                elif dport in (80,8020) and payload.startswith((b"GET ",b"HEAD ",b"POST ")) and b"\r\n\r\n" in payload[:16384]:
+                    # Only exact firmware-like unauthenticated GET URLs are retained;
+                    # never persist full headers, cookies, query strings or credentials.
                     head=payload[:8192].split(b"\r\n\r\n",1)[0].split(b"\r\n")
                     for line in head[1:]:
                         if line.lower().startswith(b"host:"):
                             h=hostname(line[5:].strip().split(b":",1)[0])
                             if h:names.append((h,"http-host"))
                             break
+                    if names:candidate=ota_capture.http_url(payload,dport)
     flow=None; flags=0
     if proto==6 and len(data)>=20 and 53 not in (sport,dport):
         local,remote=(sport,dport) if direction=="out" else (dport,sport)
         flow=(ip,other,local,remote)
         flags=data[13]
-    return ip,direction,total,names,flow,flags
+    return ip,direction,total,names,flow,flags,candidate,prefix
 
-def packets(stream,on_header=None):
+class Prefixes:
+    """Bounded, in-order TCP header assembly, no full stream or arbitrary payload storage."""
+    LIMIT=18437
+    MAX=256
+    TTL=20
+    def __init__(self):self.pending=OrderedDict()
+    def feed(self,flow,prefix,elapsed):
+        while self.pending and next(iter(self.pending.values()))[2]<elapsed-self.TTL:
+            self.pending.popitem(last=False)
+        if not prefix:return None
+        seq,payload,port=prefix
+        prior=self.pending.pop(flow,None)
+        tls=port in (443,4443)
+        begins=payload.startswith(b"\x16\x03") if tls else payload.startswith((b"GET ",b"HEAD ",b"POST "))
+        if prior:
+            data,next_seq,_=prior
+            if seq==next_seq:
+                data+=payload;next_seq=(seq+len(payload))&0xffffffff
+            elif (seq-next_seq)&0xffffffff>=0x80000000:
+                overlap=(next_seq-seq)&0xffffffff
+                if overlap<len(payload):
+                    data+=payload[overlap:];next_seq=(seq+len(payload))&0xffffffff
+            elif begins:data=payload;next_seq=(seq+len(payload))&0xffffffff
+            else:return None
+        elif begins:data=payload;next_seq=(seq+len(payload))&0xffffffff
+        else:return None
+        if len(data)>self.LIMIT:return None
+        if tls:
+            if len(data)>=5 and 5+int.from_bytes(data[3:5],"big")<=len(data):
+                return [(h,"tls-sni") for h in tls_names(data)],None
+        elif b"\r\n\r\n" in data:
+            names=[]
+            for line in data.split(b"\r\n\r\n",1)[0].split(b"\r\n")[1:]:
+                if line.lower().startswith(b"host:"):
+                    h=hostname(line[5:].strip().split(b":",1)[0])
+                    if h:names.append((h,"http-host"))
+                    break
+            return names,ota_capture.http_url(data,port)
+        self.pending[flow]=(data,next_seq,elapsed)
+        while len(self.pending)>self.MAX:self.pending.popitem(last=False)
+        return None
+
+
+def packets(stream,on_header=None,with_record=False):
     header=stream.read(24)
     if len(header)!=24:raise ValueError("missing classic PCAP global header")
     orders={b"\xd4\xc3\xb2\xa1":"<",b"\xa1\xb2\xc3\xd4":">",b"\x4d\x3c\xb2\xa1":"<",b"\xa1\xb2\x3c\x4d":">"}
@@ -341,20 +408,30 @@ def packets(stream,on_header=None):
     major,minor,_,_,snap,link=struct.unpack(order+"HHIIII",header[4:])
     if (major,minor)!=(2,4) or link!=1 or not 0<snap<=MAX_FRAME:
         raise ValueError("Ethernet PCAP with snaplen <=262144 required")
-    if on_header:on_header()
+    if on_header:on_header(snap) if with_record else on_header()
     while True:
         h=stream.read(16)
         if not h:return
         if len(h)!=16:raise ValueError("truncated packet header")
-        ts,_,size,wire=struct.unpack(order+"IIII",h)
+        ts,subsec,size,wire=struct.unpack(order+"IIII",h)
         if size>snap or size>wire:raise ValueError("invalid packet length")
         data=stream.read(size)
         if len(data)!=size:raise ValueError("truncated packet")
-        yield ts,data
+        if with_record:
+            usec=subsec//1000 if header[:4] in (b"\x4d\x3c\xb2\xa1",b"\xa1\xb2\x3c\x4d") else subsec
+            yield ts,min(usec,999999),data,wire
+        else:yield ts,data
 
 def observe(stream,live=False,session=None):
     hosts=Counter();traffic=Counter();server_traffic=Counter();flows=OrderedDict()
     latest=None;n=0;last_flush=time.monotonic()
+    leads={};events=[];prefixes=Prefixes();burst=ota_capture.Burst(DB) if live else None
+    def sync_burst(c,now):
+        if burst:
+            try:burst.sync(c,now)
+            except OSError:
+                if burst.row:c.execute("UPDATE ota_bursts SET state='error' WHERE id=? AND state='armed'",(burst.row["id"],))
+                burst.close();burst.row=None;burst.dirty=False;burst.last_sync=time.monotonic();meta(c,"burst_active","")
     stop=threading.Event();lock=threading.Lock();thread=None
     session=session or uuid.uuid4().hex
     def flush(heartbeat=False,finished=False):
@@ -368,6 +445,9 @@ def observe(stream,live=False,session=None):
                           [(*k,v[0],v[1]) for k,v in traffic.items()])
             c.executemany("INSERT INTO server_traffic VALUES(?,?,?,?,?,?) ON CONFLICT(hour,ip,host,direction) DO UPDATE SET packets=packets+excluded.packets,bytes=bytes+excluded.bytes",
                           [(*k,v[0],v[1]) for k,v in server_traffic.items()])
+            for (ip,url),stamp in leads.items():ota_capture.remember(c,ip,url,"http-get",stamp)
+            c.executemany("INSERT INTO ota_events(time,ip,host,event,bytes) VALUES(?,?,?,?,?)",events)
+            sync_burst(c,now)
             if traffic:
                 prev=c.execute("SELECT value FROM meta WHERE key='capture_last'").fetchone()
                 meta(c,"capture_last",max(latest,int(prev[0]) if prev else 0))
@@ -378,21 +458,22 @@ def observe(stream,live=False,session=None):
                 if owner and owner[0]==session:
                     if traffic:meta(c,"observer_packet_last",now)
                     if heartbeat or finished:meta(c,"observer_heartbeat",now)
-                    if finished:meta(c,"observer_state","stopped")
-        hosts.clear();traffic.clear();server_traffic.clear();last_flush=time.monotonic()
+                    if finished:meta(c,"observer_state","stopped");meta(c,"burst_active","")
+        hosts.clear();traffic.clear();server_traffic.clear();leads.clear();events.clear();last_flush=time.monotonic()
 
     def heartbeat_loop():
         while not stop.wait(HEARTBEAT_SECONDS):
             with lock:flush(heartbeat=True)
 
-    def start():
+    def start(snap):
         nonlocal thread
         if not live:return
         with connect() as c:
             now=int(time.time())
             meta(c,"observer_session",session);meta(c,"observer_started",now)
             meta(c,"observer_heartbeat",now);meta(c,"observer_packet_last",0)
-            meta(c,"observer_state","running")
+            meta(c,"observer_state","running");meta(c,"observer_snaplen",snap)
+            sync_burst(c,now)
         thread=threading.Thread(target=heartbeat_loop,daemon=True)
         thread.start()
 
@@ -401,28 +482,51 @@ def observe(stream,live=False,session=None):
         counter[key]=(packets_count+1,byte_count+total)
 
     try:
-        for ts,frame in packets(stream,start):
+        for ts,usec,frame,wire in packets(stream,start,with_record=True):
             info=frame_info(frame)
             now=time.time()
             if not info or ts>now+300 or ts<now-RETENTION:continue
-            ip,direction,total,names,flow,flags=info;hour=ts//3600*3600
+            ip,direction,total,names,flow,flags,candidate,prefix=info;hour=ts//3600*3600
             elapsed=time.monotonic()
             with lock:
                 latest=max(latest or ts,ts);n+=1
                 add(traffic,(hour,ip,direction),total)
+                if flow:
+                    if flags&2 and not flags&16:prefixes.pending.pop(flow,None)
+                    if prefix:
+                        complete=prefixes.feed(flow,prefix,elapsed)
+                        if complete:names,candidate=complete
+                    if flags&5:prefixes.pending.pop(flow,None)
                 for host,method in names:hosts[hour,ip,host,method]+=1
+                if candidate and len(leads)<500:leads[ip,candidate]=ts
+                if burst and elapsed-burst.last_sync>=3:
+                    with connect() as c:sync_burst(c,int(now))
                 # Attribute only connections with observed HTTP Host / TLS SNI.
-                # No DNS-to-IP guess, no persisted peer IPs or packet payloads.
+                # No DNS-to-IP guess; raw payload only in the explicitly armed PCAP.
                 while flows and next(iter(flows.values()))[1]<elapsed-FLOW_TTL:
                     flows.popitem(last=False)
                 if flow:
                     if flags&2 and not flags&16:flows.pop(flow,None)
                     explicit=next((h for h,method in names if method in ("http-host","tls-sni")),None)
-                    if explicit:flows[flow]=(explicit,elapsed)
+                    previous=flows.get(flow)
+                    if explicit and (not previous or previous[0]!=explicit):
+                        flows[flow]=(explicit,elapsed,0)
+                        if ota_capture.capture_host(explicit):
+                            events.append((ts,ip,explicit,"OTA/CDN connection observed",0))
                     match=flows.get(flow)
                     if match:
                         add(server_traffic,(hour,ip,match[0],direction),total)
-                        flows[flow]=(match[0],elapsed);flows.move_to_end(flow)
+                        incoming=match[2]+(total if direction=="in" else 0)
+                        if match[2]<TRANSFER_THRESHOLD<=incoming and ota_capture.capture_host(match[0]):
+                            events.append((ts,ip,match[0],"10 MiB flow threshold reached",incoming))
+                        flows[flow]=(match[0],elapsed,incoming);flows.move_to_end(flow)
+                        if burst:
+                            try:burst.record(ts,usec,frame,wire,ip,match[0],now)
+                            except OSError:
+                                with connect() as c:
+                                    if burst.row:c.execute("UPDATE ota_bursts SET state='error' WHERE id=? AND state='armed'",(burst.row["id"],))
+                                    meta(c,"burst_active","")
+                                burst.close();burst.row=None;burst.dirty=False
                     if flags&5:flows.pop(flow,None)
                     while len(flows)>MAX_FLOWS:flows.popitem(last=False)
                 if n==1 or n%1000==0 or elapsed-last_flush>=15:flush()
@@ -430,6 +534,7 @@ def observe(stream,live=False,session=None):
         stop.set()
         if thread:thread.join()
         with lock:flush(finished=bool(thread))
+        if burst:burst.close()
     return n
 
 def capture_health(meta_values,now=None):
@@ -469,7 +574,7 @@ def source_leads(c):
         and any(r["host"]==s or r["host"].endswith("."+s) for s in VENDOR)]
 
 def report():
-    result={"scope":list(IPS),"poll_interval":INTERVAL,"meta":{},"devices":[],"changes":[],"hosts":[],"traffic":[],"probes":[],"server_traffic":[],"transfer_candidates":[],"discovered_sources":[],"capture_health":capture_health({})}
+    result={"scope":list(IPS),"poll_interval":INTERVAL,"meta":{},"devices":[],"changes":[],"hosts":[],"traffic":[],"probes":[],"server_traffic":[],"transfer_candidates":[],"discovered_sources":[],"capture_health":capture_health({}),"capture_windows":[],"url_candidates":[],"timeline":[],"cdn_transfers":[]}
     if not DB.exists():return result
     with connect(False) as c:
         if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='probes'").fetchone():return result
@@ -488,6 +593,17 @@ def report():
             result["transfer_candidates"]=[dict(r) for r in c.execute(
                 "SELECT hour,ip,host,packets,bytes FROM server_traffic WHERE hour>=? AND direction='in' AND bytes>=? ORDER BY hour DESC,bytes DESC LIMIT 500",
                 (since,TRANSFER_THRESHOLD)) if classification(r["host"])=="OTA candidate"]
+        result.update(ota_capture.report(c,DB))
+        result["cdn_transfers"]=[r for r in result["server_traffic"] if r["direction"]=="in" and r["bytes"]>=TRANSFER_THRESHOLD
+                                 and ota_capture.capture_host(r["host"]) and classification(r["host"])!="OTA candidate"]
+        for r in result["changes"]:
+            if r["old"] is not None and r["field"] in ("firmware","wmrm_version","wmrm_sub_ver","ota_status_code","NewVer","VersionUpdate","ota_firmware"):
+                result["timeline"].append(dict(time=r["time"],ip=r["ip"],event=r["field"],detail=f'{r["old"]} → {r["new"]}'))
+        for r in result["transfer_candidates"]+result["cdn_transfers"]:
+            result["timeline"].append(dict(time=r["hour"],ip=r["ip"],event="Hourly transfer candidate",detail=f'{r["host"]} · {r["bytes"]/1048576:.1f} MiB'))
+        result["timeline"]=sorted(result["timeline"],key=lambda r:r["time"],reverse=True)[:500]
+        for window in result["capture_windows"]:
+            window["observer_ready"]=window["observer_ready"] and result["capture_health"]["status"] in ("quiet","live")
         result["probes"]=[dict(json.loads(r["data"]),time=r["time"]) for r in c.execute("SELECT * FROM probes ORDER BY time DESC,id")]
     return result
 

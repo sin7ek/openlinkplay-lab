@@ -103,6 +103,19 @@ class LabTest(unittest.TestCase):
         self.assertEqual(lab.analyze(lab.sha(data),path)["state"],"unsupported")
         c.close()
 
+    def test_observed_ota_receipt_provenance(self):
+        folder=lab.ARCHIVE/"imports";folder.mkdir(parents=True)
+        data=b"LPF2synthetic"
+        path=folder/"ota-example.zip";path.write_bytes(data)
+        url="http://s000.linkplay.com:8020/fw/test.zip"
+        path.with_name(path.name+".json").write_text(json.dumps({
+            "sha256":lab.sha(data),"url":url,"source":"observed OTA file URL",
+            "device_ip":"192.168.1.131","evidence":"http-get"}))
+        c=lab.connect(True);lab.migrate(c);lab.inventory(c)
+        r=c.execute("SELECT url,products FROM sources").fetchone()
+        self.assertEqual(tuple(r),(url,"Observed OTA · 192.168.1.131"))
+        c.close()
+
     def test_inventory_analyze_and_http(self):
         data=fixture()
         keys=["wifi_audio_image/abc/20230609/a31wiimubox_new_uImage_20230609",

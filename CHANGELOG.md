@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+- Opt-in one-device live capture windows (30 minutes, 256 MiB, 1 million packets, 1 GiB total quota), local private PCAP and observer-readiness status; normal monitoring remains metadata-only.
+- Bounded in-order TCP header assembly, OTA/CDN flow timeline, 10 MiB thresholds, and faster read-only polling of the armed device.
+- Exact credential-free firmware URL leads from plaintext GET, read-only OTA info and explicit owner-log scans; user-confirmed bounded package download with public-IP pinning, SHA-256 and provenance. No credentials, redirects or TLS decryption.
+- Added Rakoit third-party Fosi manifest probe; no compose/watchdog changes or firmware reanalysis.
+
 ## 0.3.5
 - Read-only authenticated pywiim fallback for the two configured Audio Pro MkII IPs; request scope enforced and redirects rejected.
 - Show API backend, authentication failure status, raw firmware/WMRM fields (allowlisted), and installed pywiim version.
