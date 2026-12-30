@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler, HTTPSHandler, Request
 from ota import NoRedirect
+import ota_pywiim
 
 DB = Path(os.environ.get("LAB_OTA_DB", "/db/ota-monitor.sqlite"))
 IPS = tuple("192.168.1." + str(i) for i in range(130, 138))
@@ -34,7 +35,7 @@ FIELDS = ("DeviceName", "project", "priv_prj", "project_build_name", "branch",
           "hardware", "firmware", "Release", "wmrm_version", "wmrm_sub_ver",
           "wmrm_capability", "ota_api_ver", "ota_interface_ver", "VersionUpdate",
           "NewVer", "update_check_count", "uart_pass_port", "communication_port",
-          "mcu_ver", "dsp_ver")
+          "mcu_ver", "dsp_ver", "FW_Release_version", "cast_ver", "security", "security_version")
 COMMANDS = ("getStatusEx", "getMvRemoteUpdateDeviceOtaInfo",
             "getMvRemoteUpdateStatus", "GetUpdateServer")
 VENDOR = ("linkplay.com", "linkplay.co", "wiimhome.com", "rakoit.com", "uyesee.com")
@@ -121,14 +122,19 @@ def probe_error(exc):
     if isinstance(exc, URLError): return type(exc.reason).__name__
     return type(exc).__name__
 
+def valid_device(d):
+    return isinstance(d,dict) and bool(clean(d.get("firmware"))) and any(
+        clean(d.get(k)) for k in ("project","priv_prj","hardware","wmrm_version"))
+
 def poll_device(ip):
+    if ip not in IPS:raise ValueError("outside monitor scope")
     result = {"ip":ip,"status":"unreachable / unsupported","data":{}}
     attempts=[]
     result["data"]["api_attempts"]=attempts
     for port in API_PORTS:
         try:
             d=status_request(ip,port,"getStatusEx")
-            if not isinstance(d,dict) or not d.get("firmware") or not any(d.get(k) for k in ("project","priv_prj","hardware","wmrm_version")):
+            if not valid_device(d):
                 attempts.append({"port":port,"result":"unrecognized response"})
                 continue
         except (OSError,ValueError) as exc:
@@ -138,6 +144,7 @@ def poll_device(ip):
         result["status"]="online"
         data={k:clean(d.get(k)) for k in FIELDS}
         data["api_port"]=port
+        data["api_backend"]="native"
         data["api_attempts"]=attempts
         for cmd in COMMANDS[1:]:
             try:
@@ -159,7 +166,31 @@ def poll_device(ip):
                                             for x in images[:32] if isinstance(x,dict)]
             except (OSError,ValueError): pass
         result["data"]=data
-        break
+        return result
+    # The two configured MkII speakers previously required mTLS on 4443.
+    # Only try the authenticated library when the ordinary probe actually
+    # reached a TLS service; do not slow down polling a powered-off device.
+    if ip in ota_pywiim.AUDIO_PRO_IPS and any(
+        a["port"]==4443 and a["result"].startswith(("SSL","TLS")) for a in attempts
+    ):
+        result["status"]="reachable / TLS authentication required"
+        attempt={"port":4443,"backend":"pywiim"}
+        attempts.append(attempt)
+        try:
+            d=ota_pywiim.read_status(ip)
+            if not valid_device(d):
+                attempt["result"]="unrecognized response"
+            else:
+                attempt["result"]="OK"
+                data={k:clean(d.get(k)) for k in FIELDS}
+                data.update(api_port=4443,api_backend="pywiim",api_attempts=attempts)
+                result.update(status="online",data=data)
+        except Exception as exc:
+            # No exception message/body: may contain private device information.
+            attempt["result"]=type(exc).__name__
+        return result
+    if any(a["result"].startswith("HTTP ") or a["result"]=="unrecognized response" for a in attempts):
+        result["status"]="reachable / unsupported"
     return result
 
 def store_device(c, row, stamp):
@@ -170,7 +201,7 @@ def store_device(c, row, stamp):
     if row["status"]=="online":
         previous=json.loads(old["data"]) if old else {}
         for field in ("firmware","project","priv_prj","project_build_name","wmrm_version",
-                      "wmrm_sub_ver","wmrm_capability","ota_firmware","update_server","uart_pass_port"):
+                      "wmrm_sub_ver","wmrm_capability","ota_firmware","update_server","uart_pass_port","FW_Release_version","mcu_ver"):
             new=data.get(field)
             if new is not None and new!=previous.get(field):
                 c.execute("INSERT INTO changes(time,ip,field,old,new) VALUES (?,?,?,?,?)",
@@ -200,7 +231,7 @@ def monitor(once=False):
             result=list(pool.map(poll_device,IPS))
         with connect() as c:
             for row in result: store_device(c,row,stamp)
-            meta(c,"poll_last",stamp);prune(c,stamp)
+            meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed");prune(c,stamp)
         print(f"OTA poll: {sum(x['status']=='online' for x in result)}/{len(IPS)} reachable",flush=True)
         if once:return
         time.sleep(INTERVAL)

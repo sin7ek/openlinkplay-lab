@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.4</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.5</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -205,7 +205,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.4 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.5 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
@@ -251,7 +251,7 @@ async function loadMonitor(){
  try{
   const d=await api('/api/ota-monitor'),byip=Object.fromEntries(d.devices.map(r=>[r.ip,r])),scope=d.scope.map(ip=>byip[ip]||{ip,status:'niet gecontroleerd',data:{}}),meta=d.meta||{},p=Object.fromEntries(d.probes.map(r=>[r.id,r]));
   const health=d.capture_health||{},states={live:'Capture actief',quiet:'Observer actief · geen recent passend verkeer',stale:'WAARSCHUWING: observer-heartbeat verouderd',stopped:'WAARSCHUWING: observer gestopt',not_started:'WAARSCHUWING: live watchdog nog niet verbonden'};
-  set('monitorState',scope.filter(x=>x.status==='online').length+' / '+scope.length+' laatste poll online · '+(health.poll_stale?'Polling verouderd · ':'')+'Laatste poll: '+stamp(meta.poll_last)+' · Laatste capture-invoer: '+stamp(meta.ingest_last)+' · Laatste waargenomen pakket: '+stamp(meta.capture_last));
+  set('monitorState',scope.filter(x=>x.status==='online').length+' / '+scope.length+' laatste poll online · '+(health.poll_stale?'Polling verouderd · ':'')+'Laatste poll: '+stamp(meta.poll_last)+' · pywiim: '+(meta.pywiim_version||'—')+' · Laatste capture-invoer: '+stamp(meta.ingest_last)+' · Laatste waargenomen pakket: '+stamp(meta.capture_last));
   set('monitorHealth',(states[health.status]||'Capturestatus onbekend')+' · Heartbeat: '+stamp(meta.observer_heartbeat));
   $('monitorHealth').className=health.status==='live'||health.status==='quiet'?'good':'warn-text';
   table($('monitorDevices'),['IP / apparaat','Status / laatst gezien','Project / build','Hardware','Firmware / release','WMRM / cap','OTA / UART','API-tests'],scope,r=>[
@@ -260,7 +260,7 @@ async function loadMonitor(){
    r.data.hardware,[r.data.firmware,r.data.Release].filter(Boolean).join(' / '),
    (r.data.wmrm_version||'—')+(r.data.wmrm_sub_ver?'.'+r.data.wmrm_sub_ver:'')+' · '+(r.data.wmrm_capability||'—'),
    [r.data.ota_api_ver?'API '+r.data.ota_api_ver:null,r.data.ota_firmware?'Update '+r.data.ota_firmware:null,r.data.ota_status_code!=null?'Status '+r.data.ota_status_code:null,r.data.update_server,r.data.uart_pass_port!=null?'UART '+r.data.uart_pass_port:null].filter(Boolean).join(' · '),
-   (r.data.api_attempts||[]).map(a=>a.port+': '+a.result).join(' · ')
+   [r.data.api_backend?'Laatste succes: '+r.data.api_backend:null,...(r.data.api_attempts||[]).map(a=>(a.backend?a.backend+' ':'')+a.port+': '+a.result)].filter(Boolean).join(' · ')
   ],r=>{const b=openDetail('Apparaat / '+r.ip);paragraph(b,'Laatste bereikbaarheid',stamp(r.last_seen));b.append(node('pre',JSON.stringify(r.data,null,2)))});
   table($('monitorChanges'),['Tijd','IP','Veld','Vorige','Nieuw'],d.changes,x=>[stamp(x.time),x.ip,x.field,x.old,x.new]);
   table($('monitorHosts'),['IP','Host','Bewijs','Aantal','Laatste uur','Classificatie'],d.hosts,x=>[x.ip,x.host,x.method,num(x.count),stamp(x.last_hour),x.classification]);

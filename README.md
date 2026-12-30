@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.4
+# OpenLinkplay Lab v0.3.5
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,64 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.4 .
+docker build -t openlinkplay-lab:0.3.5 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.4` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.5` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.5 — Audio Pro MkII via pywiim
+
+Bestaande installaties: **Re-pull image and redeploy** bij `:latest`, zonder
+compose-, database- of watchdogwijziging. De Docker-image installeert pywiim
+op een vaste versie uit `requirements.txt`; de monitor toont de werkelijk
+geïnstalleerde versie. Bij een TLS-fout op de bekende MkII-poort 4443 van
+192.168.1.135/.136 gebruikt de monitor de upstream pywiim-client om uitsluitend
+`getStatusEx` te lezen. Scope en methode worden gecontroleerd, redirects
+geweigerd; er worden geen certificaten, tokens, UUID's, MAC-adressen of ruwe
+responses geëxporteerd. De standaard native status- en OTA-polling blijft
+ongewijzigd voor de overige apparaten. Alleen daadwerkelijk gerapporteerde
+firmware-, project-, WMRM- en andere allowlisted velden worden opgeslagen.
+Op deze fallback worden geen aanvullende OTA-commando's uitgeprobeerd.
+
+Bij een mislukte beveiligde verbinding blijft de laatste firmware-inventaris
+behouden, met actuele diagnose en status. Werking op de twee fysieke speakers
+moet na deployment worden bevestigd.
+
+### pywiim onderhouden
+
+[Dependabot](https://github.com/sin7ek/openlinkplay-lab/pulls) controleert
+wekelijks op pywiim-updates en opent een PR voor de pin in
+`requirements.txt`. Pull requests draaien de tests inclusief de adapter,
+maar publiceren geen Docker-image. Bekijk de wijziging en de groene tests
+voordat je merget. Na merge bouwt en publiceert de bestaande workflow een
+nieuwe image. Gebruik dan Portainer Re-pull and redeploy. Geen pip-upgrade in
+een draaiende container; die is niet persistent en omzeilt de testworkflow.
+De versie in de dashboard-header kan gelijk blijven bij alleen een
+dependency-update; de pywiim-versie in het OTA-tabblad toont de wijziging.
+
+Controle op Tower:
+
+```bash
+docker exec openlinkplay-lab-monitor python -c 'from importlib.metadata import version; print(version("pywiim"))'
+```
+
+De losse NUC-testinstallatie `~/pywiim-test` staat los van de container.
+Upgrade deze bewust wanneer je wilt testen:
+
+```bash
+~/pywiim-test/bin/python -m pip install --upgrade pywiim
+```
+
+Voor de bestaande source-checkout onder `~/openwiim-lab/evidence/pywiim`:
+behoud lokale onderzoekswijzigingen, controleer eerst `git status --short`,
+en update alleen een schone checkout:
+
+```bash
+cd ~/openwiim-lab/evidence/pywiim
+git status --short
+git pull --ff-only
+.venv/bin/python -m pip install -e .
+```
 
 ## Nieuw in 0.3.4 — capture-watchdog, serververkeer en Audio Pro-diagnose
 

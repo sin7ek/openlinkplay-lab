@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+- Read-only authenticated pywiim fallback for the two configured Audio Pro MkII IPs; request scope enforced and redirects rejected.
+- Show API backend, authentication failure status, raw firmware/WMRM fields (allowlisted), and installed pywiim version.
+- Pin pywiim 3.0.18 in shared requirements; weekly Dependabot PRs, tests on PRs before publishing on main.
+- No compose, firmware analyzer, database schema, or host watchdog changes.
+
 ## 0.3.4
 - Host watchdog checks SSH/observer children, container restarts and live session heartbeat, even during idle capture.
 - Separate server traffic and possible OTA-transfer views; persistent, bounded observed OTA leads and WiiM GVA endpoint.

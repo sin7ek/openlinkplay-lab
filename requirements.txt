@@ -1,0 +1,2 @@
+ubi-reader==0.8.16
+pywiim==3.0.18
