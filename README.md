@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.6
+# OpenLinkplay Lab v0.3.7
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,52 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.6 .
+docker build -t openlinkplay-lab:0.3.7 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.6` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.7` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.7 — automatische OTA-capture
+
+Een opt-in, continue selectieve capture via de bestaande OpenWrt-watchdog.
+Geen composewijzigingen. Op Tower, na Re-pull en redeploy:
+
+```bash
+docker exec openlinkplay-lab-monitor python /app/ota_auto.py enable
+docker exec openlinkplay-lab-monitor python /app/ota_auto.py status
+```
+
+Wacht op de actieve observer. Er is geen handmatige updatecheck nodig en
+de monitor verandert niets aan de apparaten. Instelling blijft behouden bij
+herstart. Voor de acht vaste IP's wordt een begrensde TCP-beginbuffer in RAM
+bijgehouden (max. 128 verbindingen van 64 KiB, 20 s). Alleen een waargenomen
+OTA-host via TLS SNI, een S3/CloudFront-host binnen 5 minuten na OTA-contact
+van hetzelfde apparaat, of een expliciete credentialvrije plaintext HTTP
+package-GET komt in aanmerking. Na respectievelijk 5 MiB, 10 MiB of
+256 KiB inkomende IP-bytes wordt de tijdelijke PCAP definitief bewaard.
+Kleine checks verdwijnen als PCAP; samengevatte verbindingmetadata blijft
+(laatste 2000, dashboard toont 200). Dubbele TCP-pakketten/headers kunnen
+meetellen; het is geen exacte bestandsgrootte of bevestiging van firmware.
+Gewone HTTP-verzoeken worden niet als raw bewaard; TLS is niet gedecodeerd.
+
+Per kandidaat: maximaal 512 MiB / 1 miljoen pakketten / 30 minuten, na
+90 s stilte afgesloten. Maximaal acht actieve en 256 bestanden, totaal
+2 GiB (los van handmatige capture), geen automatische verwijdering van
+behouden kandidaten. Onbevestigde .part-bestanden worden bij afsluiten of
+observerherstart verwijderd. Na een onderbreking blijft een gepromoveerd
+bestand beschikbaar, mogelijk onvolledig. Bij I/O-fouten stopt de automatische
+capture; metadata-monitoring blijft zo mogelijk lopen. Herstart observer
+en schakel opnieuw in na oplossen. Beperkte snaplen, router-offload,
+ongelabelde of al lopende sessies, QUIC/IPv6 en missende pakketten kunnen
+een opname incompleet maken. Automatische capture start standaard uit.
+
+Bestanden staan lokaal en privé (0600, directory 0700) in
+`/mnt/user/appdata/openlinkplay-lab/database/ota-auto/`. Niet delen of
+meenemen in appdata-back-ups als gevoelige netwerkgegevens niet gewenst zijn.
+Geen raw PCAP in dashboard of JSON-export. Handmatig verwijderen van een
+afgeronde opname: `docker exec openlinkplay-lab-monitor python /app/ota_auto.py purge <id>`.
+Uitschakelen (geen verwijdering van bewaarde kandidaten):
+`docker exec openlinkplay-lab-monitor python /app/ota_auto.py disable`.
 
 ## Nieuw in 0.3.6 — OTA Burst Capture en URL-kandidaten
 

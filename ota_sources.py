@@ -79,7 +79,7 @@ def classify(body):
 
 def probe(item):
     if item not in ARCHIVES:raise ValueError("Only fixed documented sources")
-    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.6","Accept-Encoding":"identity"})
+    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.7","Accept-Encoding":"identity"})
     result={"id":item["id"],"method":item["method"],"url":item["url"]}
     try:
         with opener().open(req,timeout=10) as r:

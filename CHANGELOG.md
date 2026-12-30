@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.7
+- Opt-in continuous selective OTA capture for eight scoped devices; bounded TCP prebuffer, private temporary per-flow capture, automatic promotion by transfer size and OTA/CDN correlation.
+- Per-flow metadata for small discarded checks, capture status and explicit purge in CLI/dashboard; no raw data in exports.
+- 512 MiB per flow, 2 GiB automatic quota, no compose/watchdog changes. No TLS decryption, no update commands or background fetching.
+
 ## 0.3.6
 - Opt-in one-device live capture windows (30 minutes, 256 MiB, 1 million packets, 1 GiB total quota), local private PCAP and observer-readiness status; normal monitoring remains metadata-only.
 - Bounded in-order TCP header assembly, OTA/CDN flow timeline, 10 MiB thresholds, and faster read-only polling of the armed device.

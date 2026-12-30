@@ -27,6 +27,7 @@ from urllib.request import build_opener, ProxyHandler, HTTPSHandler, Request
 from ota import NoRedirect
 import ota_pywiim
 import ota_capture
+import ota_auto
 
 DB = Path(os.environ.get("LAB_OTA_DB", "/db/ota-monitor.sqlite"))
 IPS = tuple("192.168.1." + str(i) for i in range(130, 138))
@@ -73,7 +74,7 @@ def connect(write=True):
         c = sqlite3.connect(DB, timeout=15)
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        c.executescript(SCHEMA + ota_capture.SCHEMA)
+        c.executescript(SCHEMA + ota_capture.SCHEMA + ota_auto.SCHEMA)
     else:
         c = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     c.row_factory = sqlite3.Row
@@ -426,12 +427,19 @@ def observe(stream,live=False,session=None):
     hosts=Counter();traffic=Counter();server_traffic=Counter();flows=OrderedDict()
     latest=None;n=0;last_flush=time.monotonic()
     leads={};events=[];prefixes=Prefixes();burst=ota_capture.Burst(DB) if live else None
+    auto=ota_auto.AutoCapture(DB) if live else None
     def sync_burst(c,now):
         if burst:
             try:burst.sync(c,now)
             except OSError:
                 if burst.row:c.execute("UPDATE ota_bursts SET state='error' WHERE id=? AND state='armed'",(burst.row["id"],))
                 burst.close();burst.row=None;burst.dirty=False;burst.last_sync=time.monotonic();meta(c,"burst_active","")
+    def sync_auto(c,now,finished=False):
+        if auto:
+            try: auto.sync(c,now,time.monotonic(),finished)
+            except OSError as exc:
+                auto.fail(type(exc).__name__)
+                auto.sync(c,now,time.monotonic(),finished)
     stop=threading.Event();lock=threading.Lock();thread=None
     session=session or uuid.uuid4().hex
     def flush(heartbeat=False,finished=False):
@@ -448,6 +456,7 @@ def observe(stream,live=False,session=None):
             for (ip,url),stamp in leads.items():ota_capture.remember(c,ip,url,"http-get",stamp)
             c.executemany("INSERT INTO ota_events(time,ip,host,event,bytes) VALUES(?,?,?,?,?)",events)
             sync_burst(c,now)
+            sync_auto(c,now,finished)
             if traffic:
                 prev=c.execute("SELECT value FROM meta WHERE key='capture_last'").fetchone()
                 meta(c,"capture_last",max(latest,int(prev[0]) if prev else 0))
@@ -474,6 +483,7 @@ def observe(stream,live=False,session=None):
             meta(c,"observer_heartbeat",now);meta(c,"observer_packet_last",0)
             meta(c,"observer_state","running");meta(c,"observer_snaplen",snap)
             sync_burst(c,now)
+            sync_auto(c,now)
         thread=threading.Thread(target=heartbeat_loop,daemon=True)
         thread.start()
 
@@ -499,15 +509,22 @@ def observe(stream,live=False,session=None):
                     if flags&5:prefixes.pending.pop(flow,None)
                 for host,method in names:hosts[hour,ip,host,method]+=1
                 if candidate and len(leads)<500:leads[ip,candidate]=ts
-                if burst and elapsed-burst.last_sync>=3:
-                    with connect() as c:sync_burst(c,int(now))
+                if (burst and elapsed-burst.last_sync>=3) or (auto and elapsed-auto.last_sync>=3):
+                    with connect() as c:
+                        sync_burst(c,int(now))
+                        sync_auto(c,int(now))
                 # Attribute only connections with observed HTTP Host / TLS SNI.
-                # No DNS-to-IP guess; raw payload only in the explicitly armed PCAP.
+                # No DNS-to-IP guess; raw payload only in opt-in capture modes.
                 while flows and next(iter(flows.values()))[1]<elapsed-FLOW_TTL:
                     flows.popitem(last=False)
                 if flow:
                     if flags&2 and not flags&16:flows.pop(flow,None)
                     explicit=next((h for h,method in names if method in ("http-host","tls-sni")),None)
+                    if auto:
+                        try:
+                            auto.record(flow,direction,total,explicit,candidate,flags,ts,usec,frame,wire,elapsed)
+                        except OSError as exc:
+                            auto.fail(type(exc).__name__)
                     previous=flows.get(flow)
                     if explicit and (not previous or previous[0]!=explicit):
                         flows[flow]=(explicit,elapsed,0)
@@ -594,6 +611,7 @@ def report():
                 "SELECT hour,ip,host,packets,bytes FROM server_traffic WHERE hour>=? AND direction='in' AND bytes>=? ORDER BY hour DESC,bytes DESC LIMIT 500",
                 (since,TRANSFER_THRESHOLD)) if classification(r["host"])=="OTA candidate"]
         result.update(ota_capture.report(c,DB))
+        result["automatic_capture"]=ota_auto.report(c,DB)
         result["cdn_transfers"]=[r for r in result["server_traffic"] if r["direction"]=="in" and r["bytes"]>=TRANSFER_THRESHOLD
                                  and ota_capture.capture_host(r["host"]) and classification(r["host"])!="OTA candidate"]
         for r in result["changes"]:

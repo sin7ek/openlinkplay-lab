@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.6</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.7</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -91,6 +91,12 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <p class="small" id="monitorState">Wachten op monitor.</p>
 <p id="monitorHealth" role="status"></p>
 <div class="tablewrap" id="monitorDevices"></div>
+<h3>Automatische OTA-capture</h3>
+<p>Optioneel continu monitoren van alle acht apparaten. Kleine OTA-verbindingen blijven alleen als metadata; grote OTA-transfers (5 MiB), CDN-transfers kort na OTA-contact (10 MiB) en expliciete openbare HTTP-bestandsdownloads (256 KiB) krijgen een lokale PCAP. Selectie is indicatief; HTTPS blijft versleuteld.</p>
+<div class="toolbar"><button id="autoEnable">Kopieer inschakelcommando</button><button id="autoDisable">Kopieer uitschakelcommando</button><button id="autoStatus">Kopieer statuscommando</button></div>
+<pre id="autoCommand"></pre><p id="autoState" role="status" class="small"></p>
+<div class="tablewrap" id="autoCaptures"></div>
+<h3>OTA-verbindingen · ook kleine checks</h3><p class="small">Inkomende en uitgaande IP-bytes per afgesloten selectie. Kleine opnames worden verwijderd; alleen deze metadata blijft. 200 recentste resultaten.</p><div class="tablewrap" id="autoFlows"></div>
 <h3>OTA Burst Capture</h3>
 <p>Neem tijdelijk pakketten op van één eigen apparaat bij herkende OTA-/CDN-verbindingen. Standaard blijft de monitor metadata-only. Maximaal 30 minuten, 256 MiB per opname en 1 GiB totaal. Wacht tot de observer de opname bevestigt vóór je de update start. HTTPS blijft versleuteld; een opname kan onvolledig zijn.</p>
 <div class="toolbar"><select id="burstIP" aria-label="Apparaat voor opname"></select><select id="burstDuration" aria-label="Opnameduur"><option value="10">10 minuten</option><option value="20">20 minuten</option><option value="30" selected>30 minuten</option></select><button id="burstArm">Kopieer startcommando</button><button id="burstStop">Kopieer stopcommando</button><button id="burstLog">Scan eigen systeemlog</button></div>
@@ -214,7 +220,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.6 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.7 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
@@ -251,6 +257,11 @@ const captureCommand = [
 ].join('\n');
 const probeCommand='docker exec openlinkplay-lab-monitor python /app/ota_monitor.py probe-sources';
 const burstBase='docker exec openlinkplay-lab-monitor python /app/ota_capture.py';
+const autoBase='docker exec openlinkplay-lab-monitor python /app/ota_auto.py';
+async function copyAuto(command){set('autoCommand',command);try{await navigator.clipboard.writeText(command)}catch(e){}}
+$('autoEnable').onclick=()=>copyAuto(autoBase+' enable');
+$('autoDisable').onclick=()=>copyAuto(autoBase+' disable');
+$('autoStatus').onclick=()=>copyAuto(autoBase+' status');
 let burstScopeReady=false;
 function captureCommandText(command){set('burstCommand',command);set('burstMessage','Voer uit op Tower.')}
 async function copyBurst(command){captureCommandText(command);try{await navigator.clipboard.writeText(command);set('burstMessage','Gekopieerd.')}catch(e){set('burstMessage','Selecteer en kopieer het commando.')}}
@@ -258,7 +269,7 @@ $('burstArm').onclick=()=>copyBurst(burstBase+' arm '+$('burstIP').value+' --min
 $('burstStop').onclick=()=>copyBurst(burstBase+' stop');
 $('burstLog').onclick=()=>copyBurst('docker exec -i openlinkplay-lab-monitor python /app/ota_capture.py scan-log '+$('burstIP').value+' < /pad/naar/gedecodeerd-syslog.txt');
 function candidateCommand(x){
- const base='install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/user/appdata/openlinkplay-lab/database:/db:ro -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.6 python /app/ota_capture.py download '+x.id;
+ const base='install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/user/appdata/openlinkplay-lab/database:/db:ro -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.7 python /app/ota_capture.py download '+x.id;
  return x.url.startsWith('http:')?'# HTTP zonder transportauthenticatie; controleer de bron.\n'+base+' --allow-http':base;
 }
 function actionButton(label,action){const b=node('button',label);b.onclick=action;return b}
@@ -290,6 +301,15 @@ async function loadMonitor(){
     if(scope.some(r=>r.ip==='192.168.1.131'))$('burstIP').value='192.168.1.131';
     burstScopeReady=true;
   }
+  const ac=d.automatic_capture||{}, ready=['live','quiet'].includes(health.status) && ac.last_sync && Date.now()/1000-ac.last_sync<75;
+  set('autoState',(ac.enabled?(ready?'INGESCHAKELD · observer actief':'INGESCHAKELD · wacht op observer'):'UITGESCHAKELD')+' · '+num(ac.pending)+' in beoordeling · '+num(ac.active)+' actief bewaard · '+num(ac.retained)+' ooit behouden · '+num(ac.discarded)+' verworpen · '+num(ac.limited)+' limietmeldingen · '+((ac.used_bytes||0)/1048576).toFixed(1)+' / 2048 MiB · '+stamp(ac.last_sync)+(ac.error?' · FOUT: '+ac.error:''));
+  table($('autoCaptures'),['IP / host','Aanleiding','Start / status','Inkomend / PCAP','Pakketten / afgekapt','Actie'],ac.captures||[],x=>[
+    x.ip+' · '+x.host,x.reason,stamp(x.started)+' · '+x.state,
+    (x.incoming/1048576).toFixed(2)+' / '+(x.bytes/1048576).toFixed(2)+' MiB',
+    num(x.packets)+' / '+num(x.truncated)+(x.start_seen?' · SYN gezien':' · start mogelijk gemist'),
+    x.file_present?actionButton('Bestandspad',()=>copyAuto('ls -lh /mnt/user/appdata/openlinkplay-lab/database/ota-auto/'+x.id+'.pcap'+(x.state!=='capturing'?'\n# Optioneel verwijderen: '+autoBase+' purge '+x.id:''))):'—']);
+  table($('autoFlows'),['IP / host','Start / einde','Uitgaand KiB','Inkomend KiB','Afloop'],ac.flows||[],x=>[
+    x.ip+' · '+x.host,stamp(x.started)+' → '+stamp(x.ended),(x.outgoing/1024).toFixed(1),(x.incoming/1024).toFixed(1),x.state]);
   set('burstSnap','Router snaplen: '+(meta.observer_snaplen||'onbekend')+' bytes. Extra poll: '+stamp(meta.burst_poll_last)+' · PCAP lokaal: /mnt/user/appdata/openlinkplay-lab/database/ota-captures/ (privé, niet in JSON-export).');
   table($('burstWindows'),['IP','Status','Start / einde','PCAP','Pakketten / afgekapt','Actie'],d.capture_windows||[],x=>[
     x.ip,x.state==='armed'?(x.observer_ready?'Opname gereed':'Wacht op observer'):x.state,stamp(x.created)+' → '+stamp(x.expires),
