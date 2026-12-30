@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.3
+# OpenLinkplay Lab v0.3.4
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,19 +40,77 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.3 .
+docker build -t openlinkplay-lab:0.3.4 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.3` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.4` in Portainer en deploy zonder Re-pull.
 
-## Nieuw in 0.3.3 — OTA-monitor & archiefbronnen
+## Nieuw in 0.3.4 — capture-watchdog, serververkeer en Audio Pro-diagnose
+
+Bestaande 0.3.3-stack: **Re-pull image and redeploy** volstaat bij `:latest`.
+Geen compose-wijziging of nieuwe firmware-analyse nodig; nieuwe tabellen
+worden additief aangemaakt in de bestaande monitor-DB.
+
+Na de update: stop het oude capture-script in Unraid User Scripts en haal de
+nieuwe watchdog uit de container:
+
+```bash
+docker cp openlinkplay-lab-monitor:/app/ota-capture-watchdog.sh /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh
+chmod 700 /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh
+```
+
+Vervang de inhoud van je bestaande User Scripts-script door:
+
+```bash
+#!/bin/bash
+exec bash /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh
+```
+
+Start in de achtergrond (At Startup of Array Start, nadat Docker beschikbaar
+is). Gebruik de bestaande beperkte SSH-sleutel en vastgelegde router-hostkey
+onder `/mnt/blackpool/openlinkplay-ssh/`; de vaste router is standaard
+192.168.1.1 en het bestaande geforceerde SSH-commando is `capture`. Afwijkende
+configuratie kan via de variabelen bovenaan het script worden ingesteld.
+Er is geen nieuwe routerconfiguratie of Docker-socketmount nodig. Stop een
+eventuele oudere instantie eerst; de watchdog gebruikt dezelfde locklocatie
+`/var/lock/openlinkplay-ota-monitor.lock`.
+
+De watchdog bewaakt beide child-processen én de container-ID/starttijd, en
+controleert een observer-heartbeat die elke 15 seconden ook zonder pakketten
+wordt bijgewerkt. Een stille verbinding is dus geen fout. Bij ontbrekende
+heartbeat na de opstartgrace, herstart of verbroken pipe worden beide
+processen gestopt en opnieuw gestart. Standaard wordt bovendien elke zes uur
+een nieuwe capture geopend. De monitor bewaart alleen metadata:
+
+- Status: actief, stil, gestopt, verouderd, of niet gestart. Offline PCAP-import
+  werkt nog via `observe` zonder `--live` en verandert de live-heartbeat niet.
+- IP-bytes per uur per herkende server, uitsluitend aan verbindingen met
+  waargenomen HTTP Host of TLS SNI toegerekend. Niet alle bytes zijn
+  toerekenbaar; IP-overhead en eventuele retransmissies tellen mee.
+- Mogelijke OTA-transfer: ten minste 10 MiB inkomend per uur op een OTA-host;
+  geen bevestiging van een firmwaredownload of bestandsnaam.
+- Automatisch geregistreerde OTA-hosts uit bestaande en nieuwe waarnemingen,
+  inclusief apparaat-IP's en bewijssoort. Onbekende leads worden niet
+  automatisch online bevraagd. De vaste bronnenlijst bevat nu ook
+  `wiimhome-ota-gva.linkplay.com`, waargenomen op Ultra en Pro.
+- Audio Pro/API-diagnose: de bestaande poorten plus HTTPS 8443 en HTTP 8080
+  als expliciete, experimentele getStatusEx-fallbacks op de acht vaste IP's.
+  Per poging wordt een beknopt resultaat opgeslagen; geen authenticatie,
+  certificaatomzeiling op externe servers, of garantie van ondersteuning.
+
+Controleer op Tower: `docker top openlinkplay-lab-monitor` (monitor en
+observe), `docker exec openlinkplay-lab-monitor python /app/ota_monitor.py capture-check`
+(exit 0 voor levende observer), en het tabblad OTA-monitor. De netwerkcapture
+blijft beperkt tot de bestaande routerfilter en de parserbeperkingen hieronder.
+
+## OTA-monitor & archiefbronnen (sinds 0.3.3)
 
 De nieuwe derde service `openlinkplay-lab-monitor` pollt standaard elke vijf
 minuten uitsluitend de acht lokale adressen 192.168.1.130 t/m 192.168.1.137.
 Alleen `getStatusEx`, `getMvRemoteUpdateDeviceOtaInfo`,
 `getMvRemoteUpdateStatus` en `GetUpdateServer` worden gelezen; geen
 updatecheck-trigger, instellingen, UART-commando's of firmware-installatie.
-De bekende lokale HTTPS-poorten 443/4443 en HTTP 80 worden geprobeerd,
+De lokale HTTPS-poorten 443/4443/8443 en HTTP 80/8080 worden geprobeerd,
 zonder redirects of tokens. Zelfondertekende certificaten op deze vaste
 lokale IP's zijn toegestaan. Audio Pro met verplichte clientcertificaten
 kan nog onbereikbaar zijn. Het overzicht behoudt laatst waargenomen metadata
@@ -74,38 +132,15 @@ de monitorgegevens, ook via `/api/ota-monitor` en
 ### OpenWrt-capture (optioneel; noodzakelijk voor netwerkobservaties)
 
 Een Docker bridge op Tower ziet het internetverkeer van andere apparaten
-niet zomaar. Gebruik daarom de router die het verkeer werkelijk doorstuurt.
-Op de hoofdrouter moet tcpdump aanwezig zijn. Controleer `br-lan` en
-de gateway. Op Tower:
+niet zomaar. Gebruik de router die het verkeer werkelijk doorstuurt. De
+watchdog hierboven gebruikt de bestaande beperkte OpenWrt-capture met
+tcpdump op br-lan, voor de acht vaste IP's en poorten 53, 80, 443, 4443 en
+8020. Controleer het routerfilter en de SSH-hostkey indien je een nieuwe
+installatie inricht. Een eenmalige, reeds geautoriseerde Ethernet-PCAP
+kan ook zonder watchdog worden ingelezen:
 
 ```bash
-ROUTER=$(ip -4 route show default | awk 'NR==1 {print $3}')
-ssh -T root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - '(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)'" |
-  docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe
-```
-
-De opdracht staat ook onder de kopieerknop in de webinterface. Start
-één stream, niet meerdere tegelijk. De SSH-verbinding vraagt zo nodig om
-het bestaande routerwachtwoord; geen credentials in de repository of
-container. Ctrl+C stopt alleen de stream. De capture kan niet zonder
-routerstream of eerder opgeslagen PCAP automatisch verkeer observeren.
-
-Voor continu gebruik: eerst SSH-sleutelauthenticatie op je eigen router en
-de hostkey controleren. Gebruik vervolgens in Unraid User Scripts (At
-Startup of Array Start, nadat Docker beschikbaar is) een script met
-onderstaande reconnect-loop, bijvoorbeeld met een bestaande dedicated
-routertoegang. Geen wachtwoord in het script of Docker mount.
-
-```bash
-#!/bin/bash
-ROUTER=$(ip -4 route show default | awk 'NR==1 {print $3}')
-while true; do
-  if docker inspect -f '{{.State.Running}}' openlinkplay-lab-monitor 2>/dev/null | grep -qx true; then
-    ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - '(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)'" |
-      docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe
-  fi
-  sleep 30
-done
+docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe < capture.pcap
 ```
 
 Metadata: UDP-DNS-vragen, complete (niet gefragmenteerde) TCP TLS

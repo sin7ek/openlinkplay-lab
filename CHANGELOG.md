@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+- Host watchdog checks SSH/observer children, container restarts and live session heartbeat, even during idle capture.
+- Separate server traffic and possible OTA-transfer views; persistent, bounded observed OTA leads and WiiM GVA endpoint.
+- Fixed-scope Audio Pro API fallback diagnostics; preserves last known inventory.
+- Additive monitor DB schema; existing compose and firmware analyzer revision unchanged.
+
 ## 0.3.3
 - Dedicated read-only OTA monitor for eight fixed LAN addresses, project/build and firmware/WMRM fields, OTA status and timestamped changes.
 - Passive Ethernet IPv4 PCAP stream consumer, allowlisted host metadata and hourly IP traffic totals; no raw capture/payload persistence.

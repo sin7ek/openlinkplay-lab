@@ -44,7 +44,7 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 </style>
 </head>
 <body>
-<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.3</div></header>
+<header><div class="brand">Open<span>Linkplay</span> Lab</div><div class="small mono">v0.3.4</div></header>
 <main>
 <div class="top"><div><h1>Firmware research</h1><div class="small">Offline index van het lokale Linkplay-archief</div></div><div id="phase" class="status">INDEX LADEN</div></div>
 <div class="cards">
@@ -89,13 +89,17 @@ dialog::backdrop{background:#000b}pre{background:#10151b;padding:12px;border-rad
 <section id="monitor" class="panel hidden">
 <div class="mini"><h2>OTA-monitor · 192.168.1.130–137</h2><div class="toolbar"><button id="monitorRefresh">Vernieuwen</button><a class="button" href="/export/ota-monitor.json">Export JSON</a></div></div>
 <p class="small" id="monitorState">Wachten op monitor.</p>
+<p id="monitorHealth" role="status"></p>
 <div class="tablewrap" id="monitorDevices"></div>
 <h3>Wijzigingen in firmware en project</h3><div class="tablewrap" id="monitorChanges"></div>
 <h3>Waargenomen update-/clouddomeinen</h3><p class="small">Bron: door jou aangeleverde OpenWrt-capture; een domein is geen bewijs van een firmwaredownload.</p>
 <div class="tablewrap" id="monitorHosts"></div>
+<h3>Mogelijke OTA-transfers</h3><p class="small">Minimaal 10 MiB inkomende IP-bytes per uur op een herkende OTA-host. Indicatie, geen bevestigde firmwaredownload.</p><div class="tablewrap" id="monitorTransfers"></div>
+<h3>Verkeer per herkende server</h3><p class="small">Alleen TCP-verbindingen met waargenomen TLS SNI of HTTP Host; DNS alleen telt niet mee. Laatste 48 uur; eerdere pakketten en onbekende hosts blijven buiten deze tabel.</p><div class="tablewrap" id="monitorServerTraffic"></div>
 <h3>Verkeer per uur</h3><p class="small">IP-bytes van de geselecteerde poorten; alle geregistreerde stromen, niet alleen OTA. Laatste 48 uur maximaal.</p><div class="tablewrap" id="monitorTraffic"></div>
-<h3>OpenWrt-verkeer aansluiten</h3><p class="small">Voer het commando uit op Tower. De service verwerkt Ethernet/IPv4-PCAP als stream en onthoudt alleen domein- en verkeerstotalen. Geen raw-payloadopslag. Ctrl+C stopt de capture; statuspolling blijft draaien. Gebruik de reconnect-loop in de README voor permanent gebruik.</p>
-<div class="toolbar"><button id="monitorCaptureCopy">Kopieer capturecommando</button><button id="monitorProbeCopy">Kopieer archieftestcommando</button></div><pre id="monitorCommand"></pre><p class="small" id="monitorMessage"></p>
+<h3>OpenWrt-verkeer aansluiten</h3><p class="small">Installeer de watchdog op Tower met de bestaande, beperkte SSH-sleutel. Stop eerst het oude User Scripts-script. De nieuwe watchdog herstelt beide processen na een containerrestart, zonder raw-payloadopslag of Docker-socketmount. Start hem één keer als achtergrondscript in Unraid.</p>
+<div class="toolbar"><button id="monitorCaptureCopy">Kopieer watchdoginstallatie</button><button id="monitorProbeCopy">Kopieer archieftestcommando</button></div><pre id="monitorCommand"></pre><p class="small" id="monitorMessage"></p>
+<h3>Automatisch ontdekte OTA-hosts</h3><p class="small">Uit de waargenomen vendor-hosts, automatisch geregistreerd met apparaat-IP en bewijssoort. Nieuwe leads zijn geen bewezen downloads en worden niet automatisch online bevraagd.</p><div class="tablewrap" id="monitorDiscovered"></div>
 <h3>Firmware-archieven en OTA-servers</h3><p class="small">Expliciete, gedocumenteerde endpoints. Voer de archieftest uit; die doet één publieke GET/HEAD per bron, zonder credentials, redirects, ID-gissingen of recursieve download.</p><div class="tablewrap" id="monitorSources"></div>
 </section>
 </main>
@@ -201,7 +205,7 @@ $('componentFilter').oninput=renderComponents;$('componentRefresh').onclick=()=>
 let otaRows=[],harvestRows={};
 const downloadable=x=>['mcu','package','quasar','metadata','document'].includes(x.kind);
 function externalLink(url,label){const a=node('a',label);if(url.startsWith('https://')){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
-function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.3 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
+function otaCommand(action,id,mirror=false){return 'install -d -o 99 -g 100 -m 770 /mnt/blackpool/openlinkplay/imports\n'+'docker run --rm --user 99:100 --cap-drop ALL --security-opt no-new-privileges --read-only --memory 256m --cpus 1 --pids-limit 64 -v /mnt/blackpool/openlinkplay/imports:/imports ghcr.io/sin7ek/openlinkplay-lab:0.3.4 python /app/ota.py '+action+' '+id+(mirror?' --mirror':'')}
 function showOtaCommand(action,id,mirror=false){const cmd=otaCommand(action,id,mirror);set('otaCommand',cmd);set('otaMessage','Voer dit commando uit in de Unraid-terminal.');return cmd}
 async function copyOta(action,id,mirror=false){const command=showOtaCommand(action,id,mirror);try{await navigator.clipboard.writeText(command);set('otaMessage','Gekopieerd. Plak in de Unraid-terminal.')}catch(e){set('otaMessage','Selecteer en kopieer het commando hierboven (clipboard niet beschikbaar).')}}
 function renderOta(){
@@ -231,8 +235,10 @@ $('close').onclick=()=>$('detail').close();$('prev').onclick=()=>{offset=Math.ma
 let timer;for(const id of ['query','state','version'])$(id).addEventListener(id==='query'?'input':'change',()=>{clearTimeout(timer);timer=setTimeout(()=>{offset=0;loadImages()},220)});
 
 const captureCommand = [
- 'ROUTER=$(ip -4 route show default | awk \'NR==1 {print $3}\')',
- 'ssh -T root@"$ROUTER" "tcpdump -i br-lan -s 4096 -U -w - \'(host 192.168.1.130 or host 192.168.1.131 or host 192.168.1.132 or host 192.168.1.133 or host 192.168.1.134 or host 192.168.1.135 or host 192.168.1.136 or host 192.168.1.137) and (port 53 or port 80 or port 443 or port 4443 or port 8020)\'" | docker exec -i openlinkplay-lab-monitor python /app/ota_monitor.py observe'
+ 'docker cp openlinkplay-lab-monitor:/app/ota-capture-watchdog.sh /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh',
+ 'chmod 700 /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh',
+ '# Stop het oude capture-script; start dit via Unraid User Scripts:',
+ 'bash /mnt/blackpool/openlinkplay-ssh/ota-capture-watchdog.sh'
 ].join('\n');
 const probeCommand='docker exec openlinkplay-lab-monitor python /app/ota_monitor.py probe-sources';
 function stamp(v){if(v===null||v===undefined||v==='')return '—';const t=new Date(Number(v)*1000);return Number.isNaN(t.valueOf())?'—':t.toLocaleString('nl-NL')}
@@ -244,17 +250,23 @@ showMonitorCommand(captureCommand);
 async function loadMonitor(){
  try{
   const d=await api('/api/ota-monitor'),byip=Object.fromEntries(d.devices.map(r=>[r.ip,r])),scope=d.scope.map(ip=>byip[ip]||{ip,status:'niet gecontroleerd',data:{}}),meta=d.meta||{},p=Object.fromEntries(d.probes.map(r=>[r.id,r]));
-  const stale=meta.poll_last&&Date.now()/1000-Number(meta.poll_last)>d.poll_interval+120;
-  set('monitorState',scope.filter(x=>x.status==='online').length+' / '+scope.length+' laatste poll online · '+(stale?'Polling verouderd · ':'')+'Laatste poll: '+stamp(meta.poll_last)+' · Laatste capture-invoer: '+stamp(meta.ingest_last)+' · Laatste waargenomen pakket: '+stamp(meta.capture_last));
-  table($('monitorDevices'),['IP / apparaat','Status / laatst gezien','Project / build','Hardware','Firmware / release','WMRM / cap','OTA / UART'],scope,r=>[
+  const health=d.capture_health||{},states={live:'Capture actief',quiet:'Observer actief · geen recent passend verkeer',stale:'WAARSCHUWING: observer-heartbeat verouderd',stopped:'WAARSCHUWING: observer gestopt',not_started:'WAARSCHUWING: live watchdog nog niet verbonden'};
+  set('monitorState',scope.filter(x=>x.status==='online').length+' / '+scope.length+' laatste poll online · '+(health.poll_stale?'Polling verouderd · ':'')+'Laatste poll: '+stamp(meta.poll_last)+' · Laatste capture-invoer: '+stamp(meta.ingest_last)+' · Laatste waargenomen pakket: '+stamp(meta.capture_last));
+  set('monitorHealth',(states[health.status]||'Capturestatus onbekend')+' · Heartbeat: '+stamp(meta.observer_heartbeat));
+  $('monitorHealth').className=health.status==='live'||health.status==='quiet'?'good':'warn-text';
+  table($('monitorDevices'),['IP / apparaat','Status / laatst gezien','Project / build','Hardware','Firmware / release','WMRM / cap','OTA / UART','API-tests'],scope,r=>[
    r.ip+' · '+(r.data.DeviceName||'—'),r.status+' · '+stamp(r.last_seen),
    [r.data.project,r.data.priv_prj,r.data.project_build_name,r.data.branch].filter(Boolean).join(' / '),
    r.data.hardware,[r.data.firmware,r.data.Release].filter(Boolean).join(' / '),
    (r.data.wmrm_version||'—')+(r.data.wmrm_sub_ver?'.'+r.data.wmrm_sub_ver:'')+' · '+(r.data.wmrm_capability||'—'),
-   [r.data.ota_api_ver?'API '+r.data.ota_api_ver:null,r.data.ota_firmware?'Update '+r.data.ota_firmware:null,r.data.ota_status_code!=null?'Status '+r.data.ota_status_code:null,r.data.update_server,r.data.uart_pass_port!=null?'UART '+r.data.uart_pass_port:null].filter(Boolean).join(' · ')
+   [r.data.ota_api_ver?'API '+r.data.ota_api_ver:null,r.data.ota_firmware?'Update '+r.data.ota_firmware:null,r.data.ota_status_code!=null?'Status '+r.data.ota_status_code:null,r.data.update_server,r.data.uart_pass_port!=null?'UART '+r.data.uart_pass_port:null].filter(Boolean).join(' · '),
+   (r.data.api_attempts||[]).map(a=>a.port+': '+a.result).join(' · ')
   ],r=>{const b=openDetail('Apparaat / '+r.ip);paragraph(b,'Laatste bereikbaarheid',stamp(r.last_seen));b.append(node('pre',JSON.stringify(r.data,null,2)))});
   table($('monitorChanges'),['Tijd','IP','Veld','Vorige','Nieuw'],d.changes,x=>[stamp(x.time),x.ip,x.field,x.old,x.new]);
   table($('monitorHosts'),['IP','Host','Bewijs','Aantal','Laatste uur','Classificatie'],d.hosts,x=>[x.ip,x.host,x.method,num(x.count),stamp(x.last_hour),x.classification]);
+  table($('monitorTransfers'),['Uur','IP','OTA-host','Inkomend MiB','Pakketten'],d.transfer_candidates||[],x=>[stamp(x.hour),x.ip,x.host,(x.bytes/1048576).toFixed(2),num(x.packets)]);
+  table($('monitorServerTraffic'),['Uur','IP','Server','Richting','Pakketten','IP MiB'],d.server_traffic||[],x=>[stamp(x.hour),x.ip,x.host,x.direction,num(x.packets),(x.bytes/1048576).toFixed(2)]);
+  table($('monitorDiscovered'),['Host','Apparaten','Bewijs','Aantal','Laatst gezien','Bronstatus'],d.discovered_sources||[],x=>[x.host,x.devices,x.methods,num(x.count),stamp(x.last_hour),x.known?'Bekende archiefbron':'Nieuwe lead']);
   table($('monitorTraffic'),['Uur','IP','Richting','Pakketten','IP MiB'],d.traffic,x=>[stamp(x.hour),x.ip,x.direction,num(x.packets),(x.bytes/1048576).toFixed(2)]);
   table($('monitorSources'),['Server / endpoint','Eerder bewijs','Laatste test','Resultaat'],d.archives,x=>{
    const r=p[x.id],box=node('div');box.append(node('div',x.name),node('div',x.url,'small mono'),externalLink(x.source,'Bron'));

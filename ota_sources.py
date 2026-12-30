@@ -38,6 +38,7 @@ ARCHIVES=[
  source("ota-linkplay","Linkplay OTA","https://ota.linkplay.com/","api","Owner-observed DNS; no public catalog established",LEGACY),
  source("ota-app","Linkplay app OTA","https://ota-app.linkplay.com/","api","Owner-observed JSON requiring IDs","https://faq.wiimhome.com/en/support/solutions/articles/72000528782"),
  source("cloud-api","Linkplay cloud API","https://cloud-api.linkplay.com/","api","Previously HTTP 403; not a public catalog","https://faq.wiimhome.com/en/support/solutions/articles/72000528782"),
+ source("wiimhome-ota-gva","WiiM OTA GVA","https://wiimhome-ota-gva.linkplay.com/","api","Owner-observed DNS and TLS SNI from WiiM Ultra and Pro; no public package URL confirmed","https://faq.wiimhome.com/en/support/solutions/articles/72000528782"),
  source("cloud-ota-gva","Audio Pro cloud OTA GVA","https://cloud-ota-gva.linkplay.com/","api","Audio Pro C5 MkII DNS evidence; public file URL unknown",AUDIOPRO),
 ]
 
@@ -77,7 +78,7 @@ def classify(body):
 
 def probe(item):
     if item not in ARCHIVES:raise ValueError("Only fixed documented sources")
-    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.3","Accept-Encoding":"identity"})
+    req=Request(item["url"],method=item["method"],headers={"User-Agent":"OpenLinkplay-Lab/0.3.4","Accept-Encoding":"identity"})
     result={"id":item["id"],"method":item["method"],"url":item["url"]}
     try:
         with opener().open(req,timeout=10) as r:

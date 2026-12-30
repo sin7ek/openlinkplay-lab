@@ -14,6 +14,10 @@ import ssl
 import struct
 import sys
 import time
+import threading
+import uuid
+from collections import Counter, OrderedDict
+from urllib.error import HTTPError, URLError
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,6 +41,12 @@ VENDOR = ("linkplay.com", "linkplay.co", "wiimhome.com", "rakoit.com", "uyesee.c
 CLOUD = ("cloudfront.net", "cloudfront.cn", "amazonaws.com", "amazonaws.com.cn")
 HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
 PORTS = {53, 80, 443, 4443, 8020}
+API_PORTS = (443, 80, 4443, 8443, 8080)
+HEARTBEAT_SECONDS = 15
+HEARTBEAT_TIMEOUT = 75
+FLOW_TTL = 1800
+MAX_FLOWS = 8192
+TRANSFER_THRESHOLD = 10 * 1024 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -48,6 +58,8 @@ CREATE TABLE IF NOT EXISTS hosts(hour INTEGER, ip TEXT, host TEXT, method TEXT,
   count INTEGER NOT NULL, PRIMARY KEY(hour,ip,host,method));
 CREATE TABLE IF NOT EXISTS traffic(hour INTEGER, ip TEXT, direction TEXT,
   packets INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(hour,ip,direction));
+CREATE TABLE IF NOT EXISTS server_traffic(hour INTEGER, ip TEXT, host TEXT, direction TEXT,
+  packets INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(hour,ip,host,direction));
 CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY, time INTEGER NOT NULL, data TEXT NOT NULL);
 """
 
@@ -90,12 +102,12 @@ def classification(host):
     return "OTA candidate" if "ota" in host or host.startswith("rlsd.") else "Vendor/cloud; purpose unknown"
 
 def status_request(ip, port, command):
-    if ip not in IPS or port not in (443,80,4443) or command not in COMMANDS:
+    if ip not in IPS or port not in API_PORTS or command not in COMMANDS:
         raise ValueError("outside fixed read-only device scope")
     # Local Linkplay certificates may be self-signed; no credentials, no redirects.
     ctx = ssl._create_unverified_context()
     client = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=ctx))
-    scheme = "http" if port==80 else "https"
+    scheme = "http" if port in (80,8080) else "https"
     with client.open(Request(f"{scheme}://{ip}:{port}/httpapi.asp?command={command}",
                              headers={"Accept":"application/json, text/plain","Connection":"close"}), timeout=3) as r:
         body = r.read(MAX_REPLY+1)
@@ -104,17 +116,29 @@ def status_request(ip, port, command):
     try: return json.loads(text)
     except ValueError: return text
 
+def probe_error(exc):
+    if isinstance(exc, HTTPError): return "HTTP " + str(exc.code)
+    if isinstance(exc, URLError): return type(exc.reason).__name__
+    return type(exc).__name__
+
 def poll_device(ip):
     result = {"ip":ip,"status":"unreachable / unsupported","data":{}}
-    for port in (443,80,4443):
+    attempts=[]
+    result["data"]["api_attempts"]=attempts
+    for port in API_PORTS:
         try:
             d=status_request(ip,port,"getStatusEx")
-            if not isinstance(d,dict) or not d.get("project") or not d.get("firmware"):
+            if not isinstance(d,dict) or not d.get("firmware") or not any(d.get(k) for k in ("project","priv_prj","hardware","wmrm_version")):
+                attempts.append({"port":port,"result":"unrecognized response"})
                 continue
-        except (OSError,ValueError): continue
+        except (OSError,ValueError) as exc:
+            attempts.append({"port":port,"result":probe_error(exc)})
+            continue
+        attempts.append({"port":port,"result":"OK"})
         result["status"]="online"
         data={k:clean(d.get(k)) for k in FIELDS}
         data["api_port"]=port
+        data["api_attempts"]=attempts
         for cmd in COMMANDS[1:]:
             try:
                 reply=status_request(ip,port,cmd)
@@ -155,6 +179,7 @@ def store_device(c, row, stamp):
     else:
         # Keep last known inventory and explicitly distinguish stale/offline.
         data=json.loads(old["data"]) if old else {}
+        data["api_attempts"]=row["data"].get("api_attempts",[])
         seen=old["last_seen"] if old else None
     c.execute("INSERT INTO devices VALUES(?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET checked=excluded.checked,last_seen=excluded.last_seen,status=excluded.status,data=excluded.data",
               (ip,stamp,seen,row["status"],json.dumps(data,ensure_ascii=True)))
@@ -162,6 +187,8 @@ def store_device(c, row, stamp):
 def prune(c, now):
     c.execute("DELETE FROM hosts WHERE hour<?",(now-RETENTION,))
     c.execute("DELETE FROM traffic WHERE hour<?",(now-RETENTION,))
+    c.execute("DELETE FROM server_traffic WHERE hour<?",(now-RETENTION,))
+    c.execute("DELETE FROM server_traffic WHERE rowid IN (SELECT rowid FROM server_traffic ORDER BY hour DESC,rowid DESC LIMIT -1 OFFSET 50000)")
     # Bound evidence and device-change history even under unexpected noisy traffic.
     c.execute("DELETE FROM hosts WHERE rowid IN (SELECT rowid FROM hosts ORDER BY hour DESC,rowid DESC LIMIT -1 OFFSET 50000)")
     c.execute("DELETE FROM changes WHERE id IN (SELECT id FROM changes ORDER BY id DESC LIMIT -1 OFFSET 10000)")
@@ -267,9 +294,14 @@ def frame_info(frame):
                             h=hostname(line[5:].strip().split(b":",1)[0])
                             if h:names.append((h,"http-host"))
                             break
-    return ip,direction,total,names
+    flow=None; flags=0
+    if proto==6 and len(data)>=20 and 53 not in (sport,dport):
+        local,remote=(sport,dport) if direction=="out" else (dport,sport)
+        flow=(ip,other,local,remote)
+        flags=data[13]
+    return ip,direction,total,names,flow,flags
 
-def packets(stream):
+def packets(stream,on_header=None):
     header=stream.read(24)
     if len(header)!=24:raise ValueError("missing classic PCAP global header")
     orders={b"\xd4\xc3\xb2\xa1":"<",b"\xa1\xb2\xc3\xd4":">",b"\x4d\x3c\xb2\xa1":"<",b"\xa1\xb2\x3c\x4d":">"}
@@ -278,6 +310,7 @@ def packets(stream):
     major,minor,_,_,snap,link=struct.unpack(order+"HHIIII",header[4:])
     if (major,minor)!=(2,4) or link!=1 or not 0<snap<=MAX_FRAME:
         raise ValueError("Ethernet PCAP with snaplen <=262144 required")
+    if on_header:on_header()
     while True:
         h=stream.read(16)
         if not h:return
@@ -288,53 +321,154 @@ def packets(stream):
         if len(data)!=size:raise ValueError("truncated packet")
         yield ts,data
 
-def observe(stream):
-    from collections import Counter
-    hosts=Counter();traffic=Counter();latest=None;last_flush=time.monotonic();n=0
-    def flush():
+def observe(stream,live=False,session=None):
+    hosts=Counter();traffic=Counter();server_traffic=Counter();flows=OrderedDict()
+    latest=None;n=0;last_flush=time.monotonic()
+    stop=threading.Event();lock=threading.Lock();thread=None
+    session=session or uuid.uuid4().hex
+    def flush(heartbeat=False,finished=False):
         nonlocal last_flush
-        if not traffic:return
+        if not traffic and not heartbeat and not finished:return
+        now=int(time.time())
         with connect() as c:
             c.executemany("INSERT INTO hosts VALUES(?,?,?,?,?) ON CONFLICT(hour,ip,host,method) DO UPDATE SET count=count+excluded.count",
                           [(*k,v) for k,v in hosts.items()])
-            grouped={}
-            for (hour,ip,direction,kind),v in traffic.items():grouped.setdefault((hour,ip,direction),{})[kind]=v
             c.executemany("INSERT INTO traffic VALUES(?,?,?,?,?) ON CONFLICT(hour,ip,direction) DO UPDATE SET packets=packets+excluded.packets,bytes=bytes+excluded.bytes",
-                          [(*k,v.get("packets",0),v.get("bytes",0)) for k,v in grouped.items()])
-            prev=c.execute("SELECT value FROM meta WHERE key='capture_last'").fetchone()
-            meta(c,"capture_last",max(latest,int(prev[0]) if prev else 0))
-            meta(c,"ingest_last",int(time.time()));prune(c,int(time.time()))
-        hosts.clear();traffic.clear();last_flush=time.monotonic()
+                          [(*k,v[0],v[1]) for k,v in traffic.items()])
+            c.executemany("INSERT INTO server_traffic VALUES(?,?,?,?,?,?) ON CONFLICT(hour,ip,host,direction) DO UPDATE SET packets=packets+excluded.packets,bytes=bytes+excluded.bytes",
+                          [(*k,v[0],v[1]) for k,v in server_traffic.items()])
+            if traffic:
+                prev=c.execute("SELECT value FROM meta WHERE key='capture_last'").fetchone()
+                meta(c,"capture_last",max(latest,int(prev[0]) if prev else 0))
+                meta(c,"ingest_last",now)
+                prune(c,now)
+            if live:
+                owner=c.execute("SELECT value FROM meta WHERE key='observer_session'").fetchone()
+                if owner and owner[0]==session:
+                    if traffic:meta(c,"observer_packet_last",now)
+                    if heartbeat or finished:meta(c,"observer_heartbeat",now)
+                    if finished:meta(c,"observer_state","stopped")
+        hosts.clear();traffic.clear();server_traffic.clear();last_flush=time.monotonic()
+
+    def heartbeat_loop():
+        while not stop.wait(HEARTBEAT_SECONDS):
+            with lock:flush(heartbeat=True)
+
+    def start():
+        nonlocal thread
+        if not live:return
+        with connect() as c:
+            now=int(time.time())
+            meta(c,"observer_session",session);meta(c,"observer_started",now)
+            meta(c,"observer_heartbeat",now);meta(c,"observer_packet_last",0)
+            meta(c,"observer_state","running")
+        thread=threading.Thread(target=heartbeat_loop,daemon=True)
+        thread.start()
+
+    def add(counter,key,total):
+        packets_count,byte_count=counter.get(key,(0,0))
+        counter[key]=(packets_count+1,byte_count+total)
+
     try:
-        for ts,frame in packets(stream):
+        for ts,frame in packets(stream,start):
             info=frame_info(frame)
-            if not info or ts>time.time()+300 or ts<time.time()-RETENTION:continue
-            ip,direction,total,names=info;hour=ts//3600*3600;latest=max(latest or ts,ts);n+=1
-            traffic[hour,ip,direction,"packets"]+=1;traffic[hour,ip,direction,"bytes"]+=total
-            for host,method in names:hosts[hour,ip,host,method]+=1
-            if n==1 or n%1000==0 or time.monotonic()-last_flush>=15:flush()
-    finally:flush()
+            now=time.time()
+            if not info or ts>now+300 or ts<now-RETENTION:continue
+            ip,direction,total,names,flow,flags=info;hour=ts//3600*3600
+            elapsed=time.monotonic()
+            with lock:
+                latest=max(latest or ts,ts);n+=1
+                add(traffic,(hour,ip,direction),total)
+                for host,method in names:hosts[hour,ip,host,method]+=1
+                # Attribute only connections with observed HTTP Host / TLS SNI.
+                # No DNS-to-IP guess, no persisted peer IPs or packet payloads.
+                while flows and next(iter(flows.values()))[1]<elapsed-FLOW_TTL:
+                    flows.popitem(last=False)
+                if flow:
+                    if flags&2 and not flags&16:flows.pop(flow,None)
+                    explicit=next((h for h,method in names if method in ("http-host","tls-sni")),None)
+                    if explicit:flows[flow]=(explicit,elapsed)
+                    match=flows.get(flow)
+                    if match:
+                        add(server_traffic,(hour,ip,match[0],direction),total)
+                        flows[flow]=(match[0],elapsed);flows.move_to_end(flow)
+                    if flags&5:flows.pop(flow,None)
+                    while len(flows)>MAX_FLOWS:flows.popitem(last=False)
+                if n==1 or n%1000==0 or elapsed-last_flush>=15:flush()
+    finally:
+        stop.set()
+        if thread:thread.join()
+        with lock:flush(finished=bool(thread))
     return n
 
+def capture_health(meta_values,now=None):
+    now=int(time.time()) if now is None else now
+    def number(key):
+        try:return int(meta_values.get(key,0))
+        except (TypeError,ValueError):return 0
+    beat=number("observer_heartbeat");packet=number("observer_packet_last")
+    state=meta_values.get("observer_state")
+    if not beat: status="not_started"
+    elif state!="running":status="stopped"
+    elif now-beat>HEARTBEAT_TIMEOUT or beat>now+10:status="stale"
+    elif not packet or now-packet>300:status="quiet"
+    else:status="live"
+    poll=number("poll_last")
+    return {"status":status,"heartbeat_age":max(0,now-beat) if beat else None,
+            "packet_age":max(0,now-packet) if packet else None,
+            "poll_stale":not poll or now-poll>2*INTERVAL+60}
+
+def capture_check(session=None):
+    if not DB.exists():return False
+    try:
+        with connect(False) as c:
+            values=dict(c.execute("SELECT key,value FROM meta"))
+    except sqlite3.Error:
+        return False
+    return (not session or values.get("observer_session")==session) and capture_health(values)["status"] in ("quiet","live")
+
+def source_leads(c):
+    from ota_sources import ARCHIVES
+    known={urlsplit(x["url"]).hostname for x in ARCHIVES}
+    return [dict(r,known=r["host"] in known) for r in c.execute(
+        "SELECT host,group_concat(DISTINCT ip) AS devices,group_concat(DISTINCT method) AS methods,"
+        "sum(count) AS count,min(hour) AS first_hour,max(hour) AS last_hour FROM hosts "
+        "GROUP BY host ORDER BY last_hour DESC,host LIMIT 500")
+        if classification(r["host"])=="OTA candidate" and "*" not in r["host"]
+        and any(r["host"]==s or r["host"].endswith("."+s) for s in VENDOR)]
+
 def report():
-    result={"scope":list(IPS),"poll_interval":INTERVAL,"meta":{},"devices":[],"changes":[],"hosts":[],"traffic":[],"probes":[]}
+    result={"scope":list(IPS),"poll_interval":INTERVAL,"meta":{},"devices":[],"changes":[],"hosts":[],"traffic":[],"probes":[],"server_traffic":[],"transfer_candidates":[],"discovered_sources":[],"capture_health":capture_health({})}
     if not DB.exists():return result
     with connect(False) as c:
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='probes'").fetchone():return result
         result["meta"]=dict(c.execute("SELECT key,value FROM meta"))
         for r in c.execute("SELECT * FROM devices ORDER BY ip"):
             item=dict(r);item["data"]=json.loads(item["data"]);result["devices"].append(item)
         result["changes"]=[dict(r) for r in c.execute("SELECT * FROM changes ORDER BY id DESC LIMIT 200")]
         result["hosts"]=[dict(r,classification=classification(r["host"])) for r in c.execute("SELECT ip,host,method,sum(count) AS count,min(hour) AS first_hour,max(hour) AS last_hour FROM hosts GROUP BY ip,host,method ORDER BY last_hour DESC LIMIT 500")]
         result["traffic"]=[dict(r) for r in c.execute("SELECT * FROM traffic WHERE hour>=? ORDER BY hour DESC LIMIT 784",(int(time.time())-48*3600,))]
+        result["capture_health"]=capture_health(result["meta"])
+        result["discovered_sources"]=source_leads(c)
+        # Web may start before the upgraded monitor has added the new table.
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_traffic'").fetchone():
+            since=int(time.time())-48*3600
+            result["server_traffic"]=[dict(r) for r in c.execute("SELECT * FROM server_traffic WHERE hour>=? ORDER BY hour DESC,bytes DESC LIMIT 2000",(since,))]
+            result["transfer_candidates"]=[dict(r) for r in c.execute(
+                "SELECT hour,ip,host,packets,bytes FROM server_traffic WHERE hour>=? AND direction='in' AND bytes>=? ORDER BY hour DESC,bytes DESC LIMIT 500",
+                (since,TRANSFER_THRESHOLD)) if classification(r["host"])=="OTA candidate"]
         result["probes"]=[dict(json.loads(r["data"]),time=r["time"]) for r in c.execute("SELECT * FROM probes ORDER BY time DESC,id")]
     return result
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=("monitor","observe","report","probe-sources"));p.add_argument("--once",action="store_true")
+    p.add_argument("action",choices=("monitor","observe","report","probe-sources","capture-check"));p.add_argument("--once",action="store_true")
+    p.add_argument("--live",action="store_true",help="mark stdin as a live router stream")
+    p.add_argument("--session",help="host watchdog session identifier")
     args=p.parse_args()
     if args.action=="monitor":monitor(args.once)
-    elif args.action=="observe":print(f"Observed packets: {observe(sys.stdin.buffer)}",flush=True)
+    elif args.action=="observe":print(f"Observed packets: {observe(sys.stdin.buffer,args.live,args.session)}",flush=True)
+    elif args.action=="capture-check":sys.exit(0 if capture_check(args.session) else 1)
     elif args.action=="report":print(json.dumps(report(),indent=2))
     else:
         from ota_sources import probe_all
