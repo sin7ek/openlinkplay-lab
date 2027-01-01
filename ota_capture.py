@@ -345,7 +345,7 @@ def download(row, dest, allow_http=False):
     fd,tmp=tempfile.mkstemp(prefix=".ota-download-",suffix=".part",dir=dest)
     try:
         with os.fdopen(fd,"wb") as out:
-            conn.request("GET",p.path,headers={"User-Agent":"OpenLinkplay-Lab/0.3.7","Accept-Encoding":"identity","Connection":"close"})
+            conn.request("GET",p.path,headers={"User-Agent":"OpenLinkplay-Lab/0.3.8","Accept-Encoding":"identity","Connection":"close"})
             response=conn.getresponse()
             if response.status!=200:raise ValueError(f"HTTP {response.status}; no redirect/retry")
             ct=response.getheader("Content-Type","").lower()

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8
+- Fresh explicitly observed vendor OTA connections trigger bounded 120-second local read-only polling windows (5-second target interval, 24 starts maximum, 180-second per-IP cooldown).
+- Shared priority scheduler: no concurrent reads per device, at most four simultaneous jobs, reserved urgent capacity, regular and manual polling preserved.
+- Reuse the known API route; store allowlisted status/image snapshots and public URL leads, with dashboard/JSON visibility and persistent CLI opt-out. No new device commands or compose/watchdog changes.
+
 ## 0.3.7
 - Opt-in continuous selective OTA capture for eight scoped devices; bounded TCP prebuffer, private temporary per-flow capture, automatic promotion by transfer size and OTA/CDN correlation.
 - Per-flow metadata for small discarded checks, capture status and explicit purge in CLI/dashboard; no raw data in exports.

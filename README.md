@@ -1,4 +1,4 @@
-# OpenLinkplay Lab v0.3.7
+# OpenLinkplay Lab v0.3.8
 
 Een lokale firmwarecatalogus en offline statische ELF/WMRM-analyser voor
 Linkplay-apparaten. Geen firmware, privélogs, sleutels of apparaat-ID's in deze
@@ -40,10 +40,48 @@ Als GHCR niet beschikbaar is, kun je ook lokaal bouwen:
 ```bash
 git clone https://github.com/sin7ek/openlinkplay-lab.git
 cd openlinkplay-lab
-docker build -t openlinkplay-lab:0.3.7 .
+docker build -t openlinkplay-lab:0.3.8 .
 ```
 
-Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.7` in Portainer en deploy zonder Re-pull.
+Zet dan `LAB_IMAGE=openlinkplay-lab:0.3.8` in Portainer en deploy zonder Re-pull.
+
+## Nieuw in 0.3.8 — eventgestuurde OTA-polling
+
+Na Re-pull en redeploy is de snelle polling standaard actief; geen nieuwe
+compose of watchdog nodig. De live observer schrijft onmiddellijk een signaal
+naar de lokale monitor-DB zodra een verse uitgaande TCP-verbinding met een
+herkende vendor-OTA-host via HTTP Host/TLS SNI is vastgesteld. DNS alleen,
+offline PCAP-import, oude pakketten en algemene CDN-hosts starten geen poll.
+
+De monitor leest het betreffende lokale apparaat zo snel mogelijk uit, daarna
+ongeveer elke vijf seconden gedurende maximaal twee minuten (maximaal 24
+starts per venster; geen overlap per IP; vier gelijktijdige apparaten maximaal).
+Een normale scan kan één slot vrijlaten voor de snelle poll. Timeouts of een
+lopende poll kunnen de timing vertragen. Per IP geldt een cooldown van drie
+minuten vanaf het begin van het venster, zodat retries het niet verlengen.
+De bestaande vijfminutenpolling en handmatige Burst blijven actief.
+
+Snelle reads gebruiken enkel de eerder bekende API-route of vaste lokale
+default. Voor Audio Pro blijft dit de ondersteunde read-only pywiim
+getStatusEx; uitgebreide OTA-velden zijn daar mogelijk niet toegankelijk.
+Geen nieuwe commando's, geen update-trigger, geen externe API-aanroepen,
+geen onderschepping van TLS. De statusmomenten (ook zonder versiewijziging)
+en gefilterde image-namen/versies worden lokaal gelogd. Publieke, exacte
+firmware-URL's blijven in de bestaande URL-kandidatenlijst; querystrings,
+tokens of overige responsevelden worden niet opgeslagen. Geschiedenis is
+begrensd tot 500 afgesloten vensters en 5000 metingen (maximaal 90 dagen
+voor vensters). Dashboard/JSON tonen de 100/200 recentste vensters/metingen.
+
+Uitschakelen (of weer inschakelen) op Tower:
+
+```bash
+docker exec openlinkplay-lab-monitor python /app/ota_monitor.py reactive-disable
+docker exec openlinkplay-lab-monitor python /app/ota_monitor.py reactive-enable
+```
+
+Dit is onafhankelijk van de optionele raw PCAP-capture. De instelling blijft
+behouden na een herstart. Bij een uitschakelactie kan een al gestarte read
+nog worden afgerond.
 
 ## Nieuw in 0.3.7 — automatische OTA-capture
 

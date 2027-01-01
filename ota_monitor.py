@@ -28,6 +28,7 @@ from ota import NoRedirect
 import ota_pywiim
 import ota_capture
 import ota_auto
+import ota_reactive
 
 DB = Path(os.environ.get("LAB_OTA_DB", "/db/ota-monitor.sqlite"))
 IPS = tuple("192.168.1." + str(i) for i in range(130, 138))
@@ -74,7 +75,7 @@ def connect(write=True):
         c = sqlite3.connect(DB, timeout=15)
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        c.executescript(SCHEMA + ota_capture.SCHEMA + ota_auto.SCHEMA)
+        c.executescript(SCHEMA + ota_capture.SCHEMA + ota_auto.SCHEMA + ota_reactive.SCHEMA)
     else:
         c = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     c.row_factory = sqlite3.Row
@@ -130,12 +131,20 @@ def valid_device(d):
     return isinstance(d,dict) and bool(clean(d.get("firmware"))) and any(
         clean(d.get(k)) for k in ("project","priv_prj","hardware","wmrm_version"))
 
-def poll_device(ip):
+def poll_device(ip, route=None):
     if ip not in IPS:raise ValueError("outside monitor scope")
     result = {"ip":ip,"status":"unreachable / unsupported","data":{}}
     attempts=[]
     result["data"]["api_attempts"]=attempts
-    for port in API_PORTS:
+    # Fast event polls stay on the last known working API, rather than
+    # repeating port discovery or unauthenticated probes every five seconds.
+    if route is not None:
+        port, backend=route
+        if port not in API_PORTS or backend not in ("native","pywiim") or (backend=="pywiim" and (ip not in ota_pywiim.AUDIO_PRO_IPS or port!=4443)):
+            raise ValueError("outside fixed read-only route")
+        ports=(port,) if backend=="native" else ()
+    else:ports=API_PORTS
+    for port in ports:
         try:
             d=status_request(ip,port,"getStatusEx")
             if not valid_device(d):
@@ -175,8 +184,9 @@ def poll_device(ip):
     # The two configured MkII speakers previously required mTLS on 4443.
     # Only try the authenticated library when the ordinary probe actually
     # reached a TLS service; do not slow down polling a powered-off device.
-    if ip in ota_pywiim.AUDIO_PRO_IPS and any(
-        a["port"]==4443 and a["result"].startswith(("SSL","TLS")) for a in attempts
+    if ip in ota_pywiim.AUDIO_PRO_IPS and (
+        (route is not None and route==(4443,"pywiim")) or
+        (route is None and any(a["port"]==4443 and a["result"].startswith(("SSL","TLS")) for a in attempts))
     ):
         result["status"]="reachable / TLS authentication required"
         attempt={"port":4443,"backend":"pywiim"}
@@ -232,31 +242,94 @@ def prune(c, now):
     c.execute("DELETE FROM ota_events WHERE id IN (SELECT id FROM ota_events ORDER BY id DESC LIMIT -1 OFFSET 5000)")
     c.execute("DELETE FROM ota_events WHERE time<?",(now-RETENTION,))
     c.execute("DELETE FROM ota_urls WHERE last_seen<?",(now-RETENTION,))
+    ota_reactive.prune(c,now)
+
+def reactive_route(c,ip):
+    """Reuse only an allowlisted local endpoint; fixed defaults if never polled."""
+    row=c.execute("SELECT data FROM devices WHERE ip=?",(ip,)).fetchone()
+    if row:
+        data=json.loads(row[0]);port=data.get("api_port");backend=data.get("api_backend")
+        if backend=="native" and port in API_PORTS:return port,backend
+        if backend=="pywiim" and ip in ota_pywiim.AUDIO_PRO_IPS and port==4443:return port,backend
+    if ip in ota_pywiim.AUDIO_PRO_IPS:return 4443,"pywiim"
+    return (80 if ip==IPS[-1] else 443),"native"
+
+
+class PollScheduler:
+    """One bounded pool for regular, manual and event-driven status reads.
+
+    Jobs never overlap on the same device. Keep one slot free for urgent
+    reads when scheduling regular inventory, and give reactive jobs priority.
+    """
+    def __init__(self, c, pool):
+        self.c=c;self.pool=pool
+        self.running={}
+        self.pending=set()
+        self.regular_results=[]
+        self.regular_cycle=False
+        self.next_regular=0
+        self.last_arm=None;self.next_burst=0
+
+    def submit(self, ip, kind, now, window=None):
+        route=reactive_route(self.c,ip) if kind=="reactive" else None
+        self.running[ip]=(self.pool.submit(poll_device,ip,route) if route else self.pool.submit(poll_device,ip),kind,now,window)
+
+    def tick(self, stamp, elapsed):
+        c=self.c
+        for ip,(future,kind,started,window) in list(self.running.items()):
+            if not future.done():continue
+            self.running.pop(ip)
+            try:row=future.result()
+            except Exception as exc:
+                row={"ip":ip,"status":"unreachable / unsupported","data":{"api_attempts":[{"result":type(exc).__name__}]}}
+            with c:
+                store_device(c,row,stamp)
+                if kind=="reactive":
+                    ota_reactive.complete(c,window,row,started,stamp)
+                    meta(c,"reactive_poll_last",stamp)
+                elif kind=="burst":meta(c,"burst_poll_last",stamp)
+            if kind=="regular":self.regular_results.append(row["status"]=="online")
+        if self.regular_cycle and not self.pending and not any(item[1]=="regular" for item in self.running.values()):
+            with c:
+                meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed")
+                prune(c,stamp)
+            print(f"OTA poll: {sum(self.regular_results)}/{len(self.regular_results)} reachable",flush=True)
+            self.regular_cycle=False;self.next_regular=elapsed+INTERVAL
+        if not self.regular_cycle and elapsed>=self.next_regular:
+            self.pending=set(IPS);self.regular_results=[];self.regular_cycle=True
+        if c.execute("SELECT 1 FROM ota_reactive_windows WHERE state='active' AND expires<=? LIMIT 1",(stamp,)).fetchone():
+            with c:ota_reactive.expire(c,stamp)
+        for window in ota_reactive.due(c,stamp):
+            ip=window["ip"]
+            if len(self.running)>=4:break
+            if ip not in IPS or ip in self.running:continue
+            with c:claimed=ota_reactive.claim(c,window,stamp)
+            if claimed:self.submit(ip,"reactive",stamp,window)
+        arm=c.execute("SELECT id,ip FROM ota_bursts WHERE state='armed' AND expires>? ORDER BY created DESC LIMIT 1",(stamp,)).fetchone()
+        if arm and arm["ip"] in IPS and arm["ip"] not in self.running and len(self.running)<4 and (arm["id"]!=self.last_arm or elapsed>=self.next_burst):
+            self.submit(arm["ip"],"burst",stamp);self.last_arm=arm["id"];self.next_burst=elapsed+20
+        for ip in sorted(self.pending):
+            if len(self.running)>=3:break
+            if ip in self.running:continue
+            self.pending.remove(ip)
+            self.submit(ip,"regular",stamp)
+
 
 def monitor(once=False):
-    next_regular=0;next_burst=0;last_arm=None
-    while True:
-        stamp=int(time.time());now=time.monotonic()
-        regular=now>=next_regular
-        if regular:
-            targets=IPS
-        else:
-            with closing(connect(False)) as c:
-                arm=c.execute("SELECT id,ip FROM ota_bursts WHERE state='armed' AND expires>? ORDER BY created DESC LIMIT 1",(stamp,)).fetchone()
-            if arm and (arm["id"]!=last_arm or now>=next_burst):
-                targets=(arm["ip"],);last_arm=arm["id"];next_burst=now+20
-            else:
-                time.sleep(3);continue
+    if once:
+        stamp=int(time.time())
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            result=list(pool.map(poll_device,targets))
-        with connect() as c:
+            result=list(pool.map(poll_device,IPS))
+        with closing(connect()) as c,c:
             for row in result:store_device(c,row,stamp)
-            if regular:
-                meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed")
-                prune(c,stamp);next_regular=time.monotonic()+INTERVAL
-            else:meta(c,"burst_poll_last",stamp)
-        print(f"OTA {'poll' if regular else 'burst poll'}: {sum(x['status']=='online' for x in result)}/{len(targets)} reachable",flush=True)
-        if once:return
+            meta(c,"poll_last",stamp);meta(c,"pywiim_version",ota_pywiim.installed_version() or "not installed")
+            prune(c,stamp)
+        return
+    with closing(connect()) as c, concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        scheduler=PollScheduler(c,pool)
+        while True:
+            scheduler.tick(int(time.time()),time.monotonic())
+            time.sleep(0.5)
 
 def dns_names(data):
     if len(data)<12:return []
@@ -428,6 +501,7 @@ def observe(stream,live=False,session=None):
     latest=None;n=0;last_flush=time.monotonic()
     leads={};events=[];prefixes=Prefixes();burst=ota_capture.Burst(DB) if live else None
     auto=ota_auto.AutoCapture(DB) if live else None
+    next_signal={}
     def sync_burst(c,now):
         if burst:
             try:burst.sync(c,now)
@@ -530,6 +604,13 @@ def observe(stream,live=False,session=None):
                         flows[flow]=(explicit,elapsed,0)
                         if ota_capture.capture_host(explicit):
                             events.append((ts,ip,explicit,"OTA/CDN connection observed",0))
+                        # Persist a fresh explicit OTA host immediately, rather
+                        # than waiting for the normal 15s metadata batch.
+                        if (live and direction=="out" and ota_auto.vendor_host(explicit)
+                            and -5<=now-ts<=ota_reactive.MAX_SIGNAL_AGE and elapsed>=next_signal.get(ip,0)):
+                            with closing(connect()) as c,c:
+                                ident=ota_reactive.signal(c,ip,explicit,ts,int(now))
+                            next_signal[ip]=elapsed+(ota_reactive.COOLDOWN if ident else 5)
                     match=flows.get(flow)
                     if match:
                         add(server_traffic,(hour,ip,match[0],direction),total)
@@ -612,6 +693,7 @@ def report():
                 (since,TRANSFER_THRESHOLD)) if classification(r["host"])=="OTA candidate"]
         result.update(ota_capture.report(c,DB))
         result["automatic_capture"]=ota_auto.report(c,DB)
+        result["reactive_polling"]=ota_reactive.report(c,int(time.time()))
         result["cdn_transfers"]=[r for r in result["server_traffic"] if r["direction"]=="in" and r["bytes"]>=TRANSFER_THRESHOLD
                                  and ota_capture.capture_host(r["host"]) and classification(r["host"])!="OTA candidate"]
         for r in result["changes"]:
@@ -627,7 +709,7 @@ def report():
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=("monitor","observe","report","probe-sources","capture-check"));p.add_argument("--once",action="store_true")
+    p.add_argument("action",choices=("monitor","observe","report","probe-sources","capture-check","reactive-enable","reactive-disable"));p.add_argument("--once",action="store_true")
     p.add_argument("--live",action="store_true",help="mark stdin as a live router stream")
     p.add_argument("--session",help="host watchdog session identifier")
     args=p.parse_args()
@@ -635,6 +717,10 @@ def main():
     elif args.action=="observe":print(f"Observed packets: {observe(sys.stdin.buffer,args.live,args.session)}",flush=True)
     elif args.action=="capture-check":sys.exit(0 if capture_check(args.session) else 1)
     elif args.action=="report":print(json.dumps(report(),indent=2))
+    elif args.action in ("reactive-enable","reactive-disable"):
+        with closing(connect()) as c,c:
+            ota_reactive.toggle(c,args.action=="reactive-enable")
+        print("Reactive polling "+("enabled" if args.action=="reactive-enable" else "disabled"))
     else:
         from ota_sources import probe_all
         probe_all()
